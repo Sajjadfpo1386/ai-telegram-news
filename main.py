@@ -1,3 +1,4 @@
+```python
 import os
 import json
 import html
@@ -5,11 +6,13 @@ import re
 import time
 import requests
 import feedparser
-from urllib.parse import urlparse
 
-# =========================
-# تنظیمات
-# =========================
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+
+# =====================================
+# تنظیمات اصلی
+# =====================================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
@@ -20,6 +23,10 @@ MAX_NEWS_PER_RUN = 10
 
 TRANSLATION_URL = "https://api.mymemory.translated.net/get"
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0"
+}
+
 NEWS_SOURCES = {
     "NASA": "https://www.nasa.gov/rss/dyn/breaking_news.rss",
     "Nature": "https://www.nature.com/nature.rss",
@@ -27,12 +34,77 @@ NEWS_SOURCES = {
     "IEEE Spectrum": "https://spectrum.ieee.org/feeds/feed.rss",
 }
 
+# =====================================
+# فیلتر تخصصی مهندسی برق
+# =====================================
 
-# =========================
+KEYWORDS = [
+    "electrical engineering",
+    "electronics engineering",
+    "electronic circuit",
+    "circuit design",
+    "integrated circuit",
+    "analog circuit",
+    "digital circuit",
+    "power electronics",
+    "power system",
+    "electric power",
+    "smart grid",
+    "electrical grid",
+    "electric motor",
+    "electric machine",
+    "power generation",
+    "power transmission",
+    "power distribution",
+    "renewable energy",
+    "solar cell",
+    "photovoltaic",
+    "semiconductor",
+    "microelectronics",
+    "transistor",
+    "chip design",
+    "integrated photonics",
+    "signal processing",
+    "digital signal processing",
+    "image processing",
+    "wireless communication",
+    "telecommunication",
+    "antenna",
+    "radio frequency",
+    "microwave engineering",
+    "optical communication",
+    "fiber optic",
+    "electromagnetic",
+    "electromagnetics",
+    "electromagnetic wave",
+    "control system",
+    "control engineering",
+    "industrial control",
+    "embedded system",
+    "robotics",
+    "robot control",
+    "sensor technology",
+    "microcontroller",
+    "fpga",
+    "vlsi",
+    "pcb design",
+    "battery management system",
+    "electric vehicle",
+    "energy storage",
+    "artificial intelligence in power",
+    "machine learning in power",
+    "neural network circuit",
+    "hardware acceleration",
+    "quantum electronics",
+    "power semiconductor",
+]
+
+# =====================================
 # مدیریت اخبار منتشرشده
-# =========================
+# =====================================
 
 def load_published():
+
     try:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -42,23 +114,43 @@ def load_published():
 
 
 def save_published(data):
+
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-# =========================
+# =====================================
 # پاک‌سازی متن
-# =========================
+# =====================================
 
 def clean_text(text):
+
     text = re.sub(r"<[^>]+>", " ", text or "")
     text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip()
 
 
-# =========================
+# =====================================
+# تشخیص ارتباط خبر با مهندسی برق
+# =====================================
+
+def is_electrical_news(title, summary):
+
+    text = (title + " " + summary).lower()
+
+    for keyword in KEYWORDS:
+
+        if keyword in text:
+            return True
+
+    return False
+
+
+# =====================================
 # ترجمه انگلیسی به فارسی
-# =========================
+# =====================================
 
 def translate_text(text):
 
@@ -109,99 +201,287 @@ def translate_text(text):
 def translate_news(title, summary):
 
     try:
+
         fa_title = translate_text(title)
         fa_summary = translate_text(summary[:350])
+
+        if not fa_title:
+            return None, None
 
         return fa_title, fa_summary
 
     except Exception as error:
+
         print("خطای ترجمه:", error)
+
         return None, None
 
 
-# =========================
-# پیدا کردن عکس و فیلم
-# =========================
+# =====================================
+# استخراج اطلاعات رسانه از صفحه مقاله
+# =====================================
 
-def get_media(item):
+class MediaParser(HTMLParser):
 
-    video_extensions = (
-        ".mp4", ".mov", ".webm", ".m4v"
-    )
+    def __init__(self):
 
-    image_extensions = (
-        ".jpg", ".jpeg", ".png", ".webp", ".gif"
-    )
+        super().__init__()
 
-    candidates = []
+        self.images = []
+        self.videos = []
 
-    # رسانه‌های استاندارد RSS
+    def handle_starttag(self, tag, attrs):
+
+        attrs = dict(attrs)
+
+        if tag == "meta":
+
+            key = (
+                attrs.get("property")
+                or attrs.get("name")
+                or ""
+            ).lower()
+
+            content = attrs.get("content", "")
+
+            if not content:
+                return
+
+            if key in [
+                "og:image",
+                "og:image:url",
+                "twitter:image"
+            ]:
+                self.images.append(content)
+
+            if key in [
+                "og:video",
+                "og:video:url",
+                "og:video:secure_url"
+            ]:
+                self.videos.append(content)
+
+        if tag == "video":
+
+            src = attrs.get("src")
+
+            if src:
+                self.videos.append(src)
+
+            poster = attrs.get("poster")
+
+            if poster:
+                self.images.append(poster)
+
+        if tag == "source":
+
+            src = attrs.get("src")
+
+            if src:
+                self.videos.append(src)
+
+        if tag == "img":
+
+            src = attrs.get("src")
+
+            if src:
+                self.images.append(src)
+
+
+# =====================================
+# استخراج رسانه از RSS
+# =====================================
+
+def get_rss_media(item):
+
+    videos = []
+    images = []
+
     for media in item.get("media_content", []):
 
         url = media.get("url", "")
 
-        if url:
-            candidates.append(url)
+        if not url:
+            continue
 
-    # فایل‌های پیوست‌شده به RSS
+        media_type = media.get("type", "").lower()
+
+        if "video" in media_type:
+            videos.append(url)
+
+        elif "image" in media_type:
+            images.append(url)
+
+        else:
+
+            path = urlparse(url).path.lower()
+
+            if path.endswith((".mp4", ".webm", ".mov")):
+                videos.append(url)
+
+            elif path.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                images.append(url)
+
     for enclosure in item.get("enclosures", []):
 
-        url = enclosure.get("href") or enclosure.get("url")
+        url = enclosure.get("href") or enclosure.get("url", "")
 
-        if url:
-            candidates.append(url)
+        media_type = enclosure.get("type", "").lower()
 
-    # لینک‌های enclosure
-    for link in item.get("links", []):
+        if not url:
+            continue
 
-        if link.get("rel") == "enclosure":
+        if "video" in media_type:
+            videos.append(url)
 
-            url = link.get("href")
+        elif "image" in media_type:
+            images.append(url)
 
-            if url:
-                candidates.append(url)
-
-    # تصویر بندانگشتی
     for thumbnail in item.get("media_thumbnail", []):
 
         url = thumbnail.get("url")
 
         if url:
-            candidates.append(url)
+            images.append(url)
 
-    # جستجوی تصویر در متن HTML خبر
-    content = item.get("summary", "")
+    # ویدئو اولویت دارد
+    if videos:
+        return "video", videos[0]
 
-    image_match = re.search(
-        r'<img[^>]+src=["\']([^"\']+)["\']',
-        content,
-        re.IGNORECASE
-    )
-
-    if image_match:
-        candidates.append(image_match.group(1))
-
-    # تشخیص نوع رسانه
-    for url in candidates:
-
-        path = urlparse(url).path.lower()
-
-        if path.endswith(video_extensions):
-            return "video", url
-
-    for url in candidates:
-
-        path = urlparse(url).path.lower()
-
-        if path.endswith(image_extensions):
-            return "photo", url
+    if images:
+        return "photo", images[0]
 
     return None, None
 
 
-# =========================
-# ارسال پیام تلگرام
-# =========================
+# =====================================
+# استخراج رسانه از صفحه اصلی مقاله
+# =====================================
+
+def get_article_media(item, article_url):
+
+    print("بررسی رسانه‌های مقاله...")
+
+    # ابتدا RSS
+    media_type, media_url = get_rss_media(item)
+
+    if media_url:
+        print("رسانه از RSS پیدا شد.")
+        return media_type, urljoin(article_url, media_url)
+
+    try:
+
+        response = requests.get(
+            article_url,
+            headers=HEADERS,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        parser = MediaParser()
+
+        parser.feed(response.text)
+
+        # اولویت با ویدئوی مستقیم
+        for url in parser.videos:
+
+            url = urljoin(article_url, url)
+
+            path = urlparse(url).path.lower()
+
+            if path.endswith((".mp4", ".webm", ".mov", ".m4v")):
+
+                print("ویدئو پیدا شد.")
+
+                return "video", url
+
+        # سپس تصویر اصلی مقاله
+        for url in parser.images:
+
+            url = urljoin(article_url, url)
+
+            path = urlparse(url).path.lower()
+
+            if path.endswith(
+                (".jpg", ".jpeg", ".png", ".webp")
+            ):
+
+                print("تصویر مقاله پیدا شد.")
+
+                return "photo", url
+
+    except Exception as error:
+
+        print("خطای استخراج رسانه:", error)
+
+    print("رسانه‌ای پیدا نشد.")
+
+    return None, None
+
+
+# =====================================
+# دانلود رسانه
+# =====================================
+
+def download_media(media_url, media_type):
+
+    try:
+
+        response = requests.get(
+            media_url,
+            headers=HEADERS,
+            timeout=60,
+            stream=True
+        )
+
+        response.raise_for_status()
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        if media_type == "photo":
+
+            if not content_type.startswith("image/"):
+                return None
+
+            max_size = 9 * 1024 * 1024
+
+        else:
+
+            if not content_type.startswith("video/"):
+                return None
+
+            max_size = 49 * 1024 * 1024
+
+        content = bytearray()
+
+        for chunk in response.iter_content(1024 * 64):
+
+            if not chunk:
+                continue
+
+            content.extend(chunk)
+
+            if len(content) > max_size:
+
+                print("حجم رسانه بیش از حد مجاز است.")
+
+                return None
+
+        return bytes(content)
+
+    except Exception as error:
+
+        print("خطای دانلود رسانه:", error)
+
+        return None
+
+
+# =====================================
+# ارسال متن به تلگرام
+# =====================================
 
 def send_message(message):
 
@@ -222,14 +502,14 @@ def send_message(message):
     if not result.get("ok"):
         raise Exception(result.get("description"))
 
-    print("پیام منتشر شد!")
+    print("پیام متنی منتشر شد.")
 
 
-# =========================
-# ارسال عکس
-# =========================
+# =====================================
+# ارسال عکس به تلگرام
+# =====================================
 
-def send_photo(photo_url, caption):
+def send_photo(photo_data, caption):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
 
@@ -237,8 +517,10 @@ def send_photo(photo_url, caption):
         url,
         data={
             "chat_id": CHANNEL_ID,
-            "photo": photo_url,
             "caption": caption[:1024]
+        },
+        files={
+            "photo": ("news.jpg", photo_data)
         },
         timeout=60
     )
@@ -248,14 +530,14 @@ def send_photo(photo_url, caption):
     if not result.get("ok"):
         raise Exception(result.get("description"))
 
-    print("عکس منتشر شد!")
+    print("عکس منتشر شد.")
 
 
-# =========================
-# ارسال ویدئو
-# =========================
+# =====================================
+# ارسال ویدئو به تلگرام
+# =====================================
 
-def send_video(video_url, caption):
+def send_video(video_data, caption):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
 
@@ -263,8 +545,10 @@ def send_video(video_url, caption):
         url,
         data={
             "chat_id": CHANNEL_ID,
-            "video": video_url,
             "caption": caption[:1024]
+        },
+        files={
+            "video": ("news.mp4", video_data)
         },
         timeout=120
     )
@@ -274,14 +558,31 @@ def send_video(video_url, caption):
     if not result.get("ok"):
         raise Exception(result.get("description"))
 
-    print("ویدئو منتشر شد!")
+    print("ویدئو منتشر شد.")
 
 
-# =========================
+# =====================================
+# ساخت متن خبر
+# =====================================
+
+def create_message(title, summary, source, link):
+
+    return (
+        f"⚡ {title}\n\n"
+        f"{summary}\n\n"
+        f"📚 حوزه: مهندسی برق\n"
+        f"📡 منبع: {source}\n"
+        f"🔗 مقاله اصلی:\n{link}\n\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"🌐 @jonobnewschannel"
+    )
+
+
+# =====================================
 # انتشار خبر
-# =========================
+# =====================================
 
-def publish_news(title, summary, source, link, item):
+def publish_news(item, title, summary, source, link):
 
     fa_title, fa_summary = translate_news(
         title,
@@ -292,52 +593,58 @@ def publish_news(title, summary, source, link, item):
         print("خبر به دلیل خطای ترجمه رد شد.")
         return False
 
-    message = (
-        f"🔬 {fa_title}\n\n"
-        f"{fa_summary}\n\n"
-        f"📡 منبع: {source}\n"
-        f"🔗 خبر اصلی:\n{link}\n\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"🌐 @jonobnewschannel"
+    message = create_message(
+        fa_title,
+        fa_summary,
+        source,
+        link
     )
 
-    media_type, media_url = get_media(item)
+    media_type, media_url = get_article_media(
+        item,
+        link
+    )
 
+    if media_type and media_url:
+
+        media_data = download_media(
+            media_url,
+            media_type
+        )
+
+        if media_data:
+
+            try:
+
+                if media_type == "photo":
+                    send_photo(media_data, message)
+
+                elif media_type == "video":
+                    send_video(media_data, message)
+
+                return True
+
+            except Exception as error:
+
+                print("خطای ارسال رسانه:", error)
+
+    # اگر رسانه پیدا نشد، خبر متنی منتشر شود
     try:
 
-        if media_type == "photo":
-
-            try:
-                send_photo(media_url, message)
-
-            except Exception as error:
-                print("خطای ارسال عکس:", error)
-                send_message(message)
-
-        elif media_type == "video":
-
-            try:
-                send_video(media_url, message)
-
-            except Exception as error:
-                print("خطای ارسال ویدئو:", error)
-                send_message(message)
-
-        else:
-
-            send_message(message)
+        send_message(message)
 
         return True
 
     except Exception as error:
 
-        print("خطای انتشار خبر:", error)
+        print("خطای انتشار:", error)
+
         return False
 
 
-# =========================
-# دریافت اخبار
-# =========================
+# =====================================
+# دریافت و فیلتر اخبار
+# =====================================
 
 def collect_news():
 
@@ -352,16 +659,16 @@ def collect_news():
         if published_count >= MAX_NEWS_PER_RUN:
             break
 
-        print("\nبررسی منبع:", source)
+        print("\n======================")
+
+        print("بررسی منبع:", source)
 
         try:
 
             response = requests.get(
                 rss_url,
-                timeout=30,
-                headers={
-                    "User-Agent": "Mozilla/5.0"
-                }
+                headers=HEADERS,
+                timeout=30
             )
 
             response.raise_for_status()
@@ -370,23 +677,18 @@ def collect_news():
 
         except Exception as error:
 
-            print("خطای دریافت خبر:", error)
+            print("خطای دریافت منبع:", error)
+
             continue
 
-        print(
-            "تعداد اخبار:",
-            len(feed.entries)
-        )
+        print("تعداد اخبار:", len(feed.entries))
 
         for item in feed.entries:
 
             if published_count >= MAX_NEWS_PER_RUN:
                 break
 
-            news_id = (
-                item.get("id")
-                or item.get("link")
-            )
+            news_id = item.get("id") or item.get("link")
 
             if not news_id:
                 continue
@@ -410,14 +712,23 @@ def collect_news():
             if not title or not link:
                 continue
 
-            print("\nخبر جدید:", title)
+            print("\nبررسی خبر:", title)
+
+            # فیلتر تخصصی مهندسی برق
+            if not is_electrical_news(title, summary):
+
+                print("خبر مرتبط با مهندسی برق نیست.")
+
+                continue
+
+            print("خبر مرتبط با مهندسی برق است.")
 
             success = publish_news(
+                item,
                 title,
                 summary,
                 source,
-                link,
-                item
+                link
             )
 
             if success:
@@ -435,13 +746,19 @@ def collect_news():
 
             time.sleep(2)
 
-    print("\nتعداد نهایی اخبار:", published_count)
+    print("\n======================")
+
+    print(
+        "تعداد نهایی اخبار منتشرشده:",
+        published_count
+    )
 
 
-# =========================
+# =====================================
 # اجرای ربات
-# =========================
+# =====================================
 
 if __name__ == "__main__":
 
     collect_news()
+```
