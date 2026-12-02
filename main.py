@@ -3,13 +3,14 @@ import re
 import json
 import time
 import html
+import hashlib
+import logging
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+from io import BytesIO
+
 import requests
 import feedparser
-import xml.etree.ElementTree as ET
-
-from io import BytesIO
-from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from PIL import Image
 
@@ -18,372 +19,936 @@ from PIL import Image
 # تنظیمات اصلی
 # =====================================================
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL_ID = os.environ["CHANNEL_ID"]
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
 
-DB_FILE = "published.json"
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
+SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "jonob@example.com")
 
-MAX_NEWS_PER_RUN = int(os.getenv("MAX_NEWS_PER_RUN", "10"))
-DAYS_BACK = int(os.getenv("DAYS_BACK", "7"))
+PUBLISHED_FILE = "published.json"
 
-OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
-SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
-IEEE_API_KEY = os.getenv("IEEE_API_KEY", "")
-SPRINGER_API_KEY = os.getenv("SPRINGER_API_KEY", "")
-CORE_API_KEY = os.getenv("CORE_API_KEY", "")
-CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "")
+MAX_POSTS_PER_RUN = 8
+MAX_NEWS_PER_CATEGORY = 2
+MAX_PAPERS_PER_CATEGORY = 2
 
-MAX_IMAGE_SIZE = 10 * 1024 * 1024
+REQUEST_TIMEOUT = 20
+MAX_IMAGE_SIZE = 8 * 1024 * 1024
 MAX_VIDEO_SIZE = 45 * 1024 * 1024
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; JonobResearchBot/2.0)"
+    "User-Agent": "JonobResearchBot/1.0 (academic news aggregator)"
 }
 
-TRANSLATION_URL = "https://api.mymemory.translated.net/get"
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
 
 # =====================================================
-# دسته‌بندی موضوعات
+# دسته‌بندی‌ها
 # =====================================================
 
 CATEGORIES = {
-
-    "⚡ مهندسی برق": [
+    "برق": [
         "electrical engineering",
+        "electronics",
         "power systems",
-        "power electronics",
-        "electronic circuits",
+        "renewable energy",
         "semiconductor",
-        "microelectronics",
-        "signal processing",
-        "wireless communication",
-        "antenna",
-        "electromagnetics",
-        "control systems",
-        "VLSI",
-        "FPGA",
-        "electric machines",
-        "smart grid",
-        "photovoltaic"
+        "circuit",
+        "telecommunications",
+        "signal processing"
     ],
 
-    "💻 مهندسی کامپیوتر": [
+    "مهندسی کامپیوتر": [
         "computer engineering",
-        "computer architecture",
-        "computer networks",
-        "operating systems",
-        "embedded systems",
-        "computer hardware",
-        "cybersecurity",
-        "distributed systems",
-        "cloud computing",
+        "computer science",
         "software engineering",
-        "database systems"
+        "computer architecture",
+        "cybersecurity",
+        "computer networks",
+        "operating systems"
     ],
 
-    "🧠 هوش مصنوعی": [
+    "هوش مصنوعی": [
         "artificial intelligence",
         "machine learning",
         "deep learning",
-        "neural networks",
-        "natural language processing",
-        "computer vision",
-        "large language models",
-        "reinforcement learning",
-        "generative AI"
+        "neural network",
+        "large language model",
+        "generative ai",
+        "computer vision"
     ],
 
-    "🤖 رباتیک": [
+    "رباتیک": [
         "robotics",
         "robot",
-        "autonomous robots",
-        "robot manipulation",
-        "robot control",
-        "mobile robotics",
-        "humanoid robot",
+        "autonomous systems",
+        "drone",
         "unmanned aerial vehicle",
-        "UAV",
-        "multi-agent robotics"
+        "humanoid robot",
+        "robotic systems"
     ]
 }
 
 
 # =====================================================
-# منابع RSS
+# منابع اخبار
+# این منابع فقط در بخش اخبار استفاده می‌شوند.
 # =====================================================
 
-RSS_SOURCES = {
+NEWS_FEEDS = {
+    "برق": [
+        ("IEEE Spectrum", "https://spectrum.ieee.org/feeds/feed.rss"),
+        ("ScienceDaily", "https://www.sciencedaily.com/rss/matter_energy/electronics.xml"),
+        ("TechXplore", "https://techxplore.com/rss-feed/energy-green-tech/")
+    ],
 
-    "NASA":
-        "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+    "مهندسی کامپیوتر": [
+        ("IEEE Spectrum", "https://spectrum.ieee.org/feeds/feed.rss"),
+        ("MIT News", "https://news.mit.edu/rss/topic/computers"),
+        ("TechXplore", "https://techxplore.com/rss-feed/computer-sciences/")
+    ],
 
-    "Nature":
-        "https://www.nature.com/nature.rss",
+    "هوش مصنوعی": [
+        ("MIT News", "https://news.mit.edu/rss/topic/artificial-intelligence2"),
+        ("ScienceDaily", "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml"),
+        ("TechXplore", "https://techxplore.com/rss-feed/artificial-intelligence/")
+    ],
 
-    "IEEE Spectrum":
-        "https://spectrum.ieee.org/feeds/feed.rss",
-
-    "arXiv AI":
-        "https://export.arxiv.org/rss/cs.AI",
-
-    "arXiv Robotics":
-        "https://export.arxiv.org/rss/cs.RO",
-
-    "arXiv Electrical Systems":
-        "https://export.arxiv.org/rss/eess.SY",
-
-    "arXiv Signal Processing":
-        "https://export.arxiv.org/rss/eess.SP",
-
-    "arXiv Computer Engineering":
-        "https://export.arxiv.org/rss/cs.CE",
-
-    "arXiv Computer Vision":
-        "https://export.arxiv.org/rss/cs.CV"
+    "رباتیک": [
+        ("ScienceDaily", "https://www.sciencedaily.com/rss/computers_math/robotics.xml"),
+        ("TechXplore", "https://techxplore.com/rss-feed/robotics-news/"),
+        ("NASA", "https://www.nasa.gov/news-release/feed/")
+    ]
 }
 
 
 # =====================================================
-# مدیریت اخبار منتشرشده
+# ابزارهای عمومی
 # =====================================================
 
-def load_published():
-
-    try:
-
-        with open(DB_FILE, "r", encoding="utf-8") as file:
-
-            data = json.load(file)
-
-            return set(data if isinstance(data, list) else [])
-
-    except (FileNotFoundError, json.JSONDecodeError):
-
-        return set()
+def get_session():
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    return session
 
 
-def save_published(items):
-
-    with open(DB_FILE, "w", encoding="utf-8") as file:
-
-        json.dump(
-            sorted(items),
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
+SESSION = get_session()
 
 
-# =====================================================
-# پاک‌سازی متن
-# =====================================================
+def clean_text(text):
+    if not text:
+        return ""
 
-def clean_text(value):
+    soup = BeautifulSoup(str(text), "html.parser")
+    text = soup.get_text(" ", strip=True)
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text)
 
-    value = re.sub(r"<[^>]+>", " ", value or "")
-
-    value = html.unescape(value)
-
-    return re.sub(r"\s+", " ", value).strip()
+    return text.strip()
 
 
-def shorten(text, limit):
-
+def shorten(text, limit=250):
     text = clean_text(text)
 
     if len(text) <= limit:
         return text
 
-    shortened = text[:limit].rsplit(" ", 1)[0]
-
-    return shortened.rstrip(" ,.;:-") + "..."
+    return text[:limit].rsplit(" ", 1)[0].strip() + "..."
 
 
-# =====================================================
-# تشخیص دسته مقاله
-# =====================================================
-
-def classify(title, abstract=""):
-
-    text = (title + " " + abstract).lower()
-
-    scores = {}
-
-    for category, terms in CATEGORIES.items():
-
-        score = sum(
-            1 for term in terms
-            if term.lower() in text
-        )
-
-        if score:
-            scores[category] = score
-
-    if not scores:
-        return None
-
-    return max(scores, key=scores.get)
-
-
-# =====================================================
-# ترجمه انگلیسی به فارسی
-# =====================================================
-
-def translate_text(text):
-
-    text = (text or "").strip()
+def translate_to_persian(text):
+    """
+    ترجمه متن به فارسی با MyMemory.
+    اگر سرویس ترجمه در دسترس نباشد، متن اصلی برگردانده می‌شود.
+    """
 
     if not text:
         return ""
 
-    chunks = [
-        text[i:i + 350]
-        for i in range(0, min(len(text), 1000), 350)
-    ]
+    text = text[:450]
 
-    output = []
+    try:
+        response = SESSION.get(
+            "https://api.mymemory.translated.net/get",
+            params={
+                "q": text,
+                "langpair": "en|fa"
+            },
+            timeout=REQUEST_TIMEOUT
+        )
 
-    for chunk in chunks:
+        data = response.json()
 
-        try:
+        translated = data.get("responseData", {}).get(
+            "translatedText", ""
+        )
 
-            response = requests.get(
-                TRANSLATION_URL,
-                params={
-                    "q": chunk,
-                    "langpair": "en|fa"
-                },
-                timeout=25
+        translated = html.unescape(translated)
+
+        if translated and "MYMEMORY WARNING" not in translated:
+            return translated
+
+    except Exception as error:
+        logging.warning("Translation error: %s", error)
+
+    return text
+
+
+def get_date(item):
+    try:
+        if item.get("published_parsed"):
+            dt = datetime(*item.published_parsed[:6])
+            return dt.strftime("%Y-%m-%d")
+
+        if item.get("updated_parsed"):
+            dt = datetime(*item.updated_parsed[:6])
+            return dt.strftime("%Y-%m-%d")
+
+    except Exception:
+        pass
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def make_id(url, title):
+    value = url or title
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def load_published():
+    if not os.path.exists(PUBLISHED_FILE):
+        return set()
+
+    try:
+        with open(PUBLISHED_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        return set(data)
+
+    except Exception:
+        return set()
+
+
+def save_published(published):
+    try:
+        with open(PUBLISHED_FILE, "w", encoding="utf-8") as file:
+            json.dump(
+                list(published)[-5000:],
+                file,
+                ensure_ascii=False,
+                indent=2
             )
 
-            response.raise_for_status()
-
-            data = response.json()
-
-            translated = (
-                data.get("responseData", {})
-                .get("translatedText", "")
-            )
-
-            if not translated:
-                return text
-
-            output.append(html.unescape(translated))
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print("Translation error:", error)
-
-            return text
-
-    return " ".join(output)
+    except Exception as error:
+        logging.error("Could not save published items: %s", error)
 
 
-def translate_pair(title, abstract):
+def is_relevant(title, description, category):
+    """
+    بررسی ارتباط مطلب با دسته‌بندی.
+    """
 
-    fa_title = translate_text(title)
+    text = (title + " " + description).lower()
 
-    fa_abstract = translate_text(
-        (abstract or "")[:650]
-    )
+    keywords = CATEGORIES.get(category, [])
 
-    return fa_title, fa_abstract
+    return any(keyword.lower() in text for keyword in keywords)
 
 
 # =====================================================
-# بررسی اعتبار آدرس تصویر
+# دریافت اخبار از RSS
 # =====================================================
 
-def valid_image_url(url):
+def fetch_news():
+    results = []
+
+    for category, feeds in NEWS_FEEDS.items():
+
+        for source_name, feed_url in feeds:
+
+            try:
+                logging.info(
+                    "Fetching news: %s - %s",
+                    category,
+                    source_name
+                )
+
+                response = SESSION.get(
+                    feed_url,
+                    timeout=REQUEST_TIMEOUT
+                )
+
+                response.raise_for_status()
+
+                feed = feedparser.parse(response.content)
+
+                for entry in feed.entries[:15]:
+
+                    title = clean_text(entry.get("title", ""))
+                    link = entry.get("link", "")
+
+                    description = clean_text(
+                        entry.get("summary", "")
+                    )
+
+                    if not title or not link:
+                        continue
+
+                    if not is_relevant(
+                        title,
+                        description,
+                        category
+                    ):
+                        continue
+
+                    results.append({
+                        "type": "news",
+                        "category": category,
+                        "title": title,
+                        "description": description,
+                        "url": link,
+                        "source": source_name,
+                        "date": get_date(entry),
+                        "image": get_rss_image(entry),
+                        "video": "",
+                        "id": make_id(link, title)
+                    })
+
+            except Exception as error:
+                logging.warning(
+                    "News source failed (%s): %s",
+                    source_name,
+                    error
+                )
+
+    return results
+
+
+# =====================================================
+# استخراج تصویر از RSS
+# =====================================================
+
+def get_rss_image(entry):
+
+    try:
+        for item in entry.get("media_content", []):
+            url = item.get("url", "")
+
+            if url and valid_media_url(url):
+                return url
+
+        for item in entry.get("media_thumbnail", []):
+            url = item.get("url", "")
+
+            if url and valid_media_url(url):
+                return url
+
+        for item in entry.get("links", []):
+            if item.get("type", "").startswith("image/"):
+                return item.get("href", "")
+
+        summary = entry.get("summary", "")
+        soup = BeautifulSoup(summary, "html.parser")
+
+        image = soup.find("img")
+
+        if image:
+            return image.get("src", "")
+
+    except Exception:
+        pass
+
+    return ""
+
+
+def valid_media_url(url):
 
     if not url:
         return False
 
     url = url.lower()
 
-    blocked_words = [
+    blocked = [
         "logo",
-        "icon",
-        "avatar",
         "favicon",
+        "avatar",
+        "icon",
         "banner",
         "advertisement",
-        "advert",
-        "sprite",
         "tracking",
         "pixel",
-        "placeholder",
-        "loading"
+        "placeholder"
     ]
 
-    if any(word in url for word in blocked_words):
+    if any(word in url for word in blocked):
         return False
 
-    if not url.startswith(("http://", "https://")):
-        return False
-
-    return True
+    return url.startswith("http://") or url.startswith("https://")
 
 
 # =====================================================
-# استخراج عکس و فیلم از صفحه مقاله
+# دریافت مقالات از arXiv
 # =====================================================
 
-def extract_page_media(page_url):
+ARXIV_QUERIES = {
+    "برق": [
+        'cat:eess.SY',
+        'cat:eess.SP',
+        'cat:eess.IV'
+    ],
 
-    result = {
-        "image": "",
-        "video": ""
-    }
+    "مهندسی کامپیوتر": [
+        'cat:cs.CE',
+        'cat:cs.DC',
+        'cat:cs.NI'
+    ],
 
-    if not page_url:
-        return result
+    "هوش مصنوعی": [
+        'cat:cs.AI',
+        'cat:cs.LG',
+        'cat:cs.CV'
+    ],
+
+    "رباتیک": [
+        'cat:cs.RO'
+    ]
+}
+
+
+def fetch_arxiv():
+
+    results = []
+
+    for category, queries in ARXIV_QUERIES.items():
+
+        for query in queries:
+
+            try:
+                response = SESSION.get(
+                    "https://export.arxiv.org/api/query",
+                    params={
+                        "search_query": query,
+                        "start": 0,
+                        "max_results": 5,
+                        "sortBy": "submittedDate",
+                        "sortOrder": "descending"
+                    },
+                    timeout=REQUEST_TIMEOUT
+                )
+
+                response.raise_for_status()
+
+                feed = feedparser.parse(response.content)
+
+                for entry in feed.entries:
+
+                    title = clean_text(entry.get("title", ""))
+                    description = clean_text(
+                        entry.get("summary", "")
+                    )
+
+                    link = entry.get("link", "")
+
+                    if not title or not link:
+                        continue
+
+                    results.append({
+                        "type": "paper",
+                        "category": category,
+                        "title": title,
+                        "description": description,
+                        "url": link,
+                        "source": "arXiv",
+                        "date": get_date(entry),
+                        "image": "",
+                        "video": "",
+                        "authors": ", ".join(
+                            author.get("name", "")
+                            for author in entry.get("authors", [])[:5]
+                        ),
+                        "journal": "arXiv",
+                        "id": make_id(link, title)
+                    })
+
+            except Exception as error:
+                logging.warning("arXiv error: %s", error)
+
+    return results
+
+
+# =====================================================
+# دریافت مقالات از OpenAlex
+# =====================================================
+
+def fetch_openalex():
+
+    results = []
+
+    for category, keywords in CATEGORIES.items():
+
+        query = keywords[0]
+
+        try:
+            params = {
+                "search": query,
+                "per-page": 5,
+                "sort": "publication_date:desc",
+                "select": (
+                    "id,doi,title,publication_date,"
+                    "authorships,primary_location,abstract_inverted_index"
+                )
+            }
+
+            if OPENALEX_API_KEY:
+                params["api_key"] = OPENALEX_API_KEY
+
+            response = SESSION.get(
+                "https://api.openalex.org/works",
+                params=params,
+                timeout=REQUEST_TIMEOUT
+            )
+
+            response.raise_for_status()
+
+            works = response.json().get("results", [])
+
+            for work in works:
+
+                title = clean_text(work.get("title", ""))
+
+                if not title:
+                    continue
+
+                abstract = reconstruct_abstract(
+                    work.get("abstract_inverted_index")
+                )
+
+                location = work.get("primary_location") or {}
+                source = location.get("source") or {}
+
+                journal = source.get("display_name", "OpenAlex")
+
+                doi = work.get("doi", "")
+
+                url = (
+                    doi
+                    if doi
+                    else work.get("id", "")
+                )
+
+                authors = []
+
+                for author in work.get("authorships", [])[:5]:
+                    author_info = author.get("author", {})
+                    authors.append(
+                        author_info.get("display_name", "")
+                    )
+
+                if not is_relevant(title, abstract, category):
+                    continue
+
+                results.append({
+                    "type": "paper",
+                    "category": category,
+                    "title": title,
+                    "description": abstract,
+                    "url": url,
+                    "source": "OpenAlex",
+                    "date": work.get("publication_date", ""),
+                    "image": "",
+                    "video": "",
+                    "authors": ", ".join(
+                        name for name in authors if name
+                    ),
+                    "journal": journal,
+                    "id": make_id(url, title)
+                })
+
+        except Exception as error:
+            logging.warning("OpenAlex error: %s", error)
+
+    return results
+
+
+def reconstruct_abstract(index):
+
+    if not index:
+        return ""
 
     try:
+        words = {}
 
-        response = requests.get(
-            page_url,
-            headers=HEADERS,
-            timeout=20,
-            allow_redirects=True
+        for word, positions in index.items():
+            for position in positions:
+                words[position] = word
+
+        return " ".join(
+            words[position]
+            for position in sorted(words)
+        )
+
+    except Exception:
+        return ""
+
+
+# =====================================================
+# دریافت مقالات از Crossref
+# =====================================================
+
+def fetch_crossref():
+
+    results = []
+
+    for category, keywords in CATEGORIES.items():
+
+        query = keywords[0]
+
+        try:
+            response = SESSION.get(
+                "https://api.crossref.org/works",
+                params={
+                    "query": query,
+                    "rows": 5,
+                    "sort": "published",
+                    "order": "desc",
+                    "select": (
+                        "title,author,DOI,published,"
+                        "container-title,URL,abstract"
+                    )
+                },
+                headers={
+                    "User-Agent": (
+                        f"JonobBot/1.0 (mailto:{CONTACT_EMAIL})"
+                    )
+                },
+                timeout=REQUEST_TIMEOUT
+            )
+
+            response.raise_for_status()
+
+            items = response.json().get(
+                "message", {}
+            ).get("items", [])
+
+            for item in items:
+
+                title_list = item.get("title", [])
+
+                if not title_list:
+                    continue
+
+                title = clean_text(title_list[0])
+                abstract = clean_text(item.get("abstract", ""))
+
+                if not is_relevant(title, abstract, category):
+                    continue
+
+                doi = item.get("DOI", "")
+
+                url = (
+                    "https://doi.org/" + doi
+                    if doi
+                    else item.get("URL", "")
+                )
+
+                authors = []
+
+                for author in item.get("author", [])[:5]:
+                    name = (
+                        author.get("given", "") + " " +
+                        author.get("family", "")
+                    ).strip()
+
+                    if name:
+                        authors.append(name)
+
+                published = item.get("published", {}).get(
+                    "date-parts", [[]]
+                )
+
+                date = ""
+
+                if published and published[0]:
+                    date = "-".join(
+                        str(value) for value in published[0]
+                    )
+
+                journal_list = item.get("container-title", [])
+                journal = (
+                    journal_list[0]
+                    if journal_list
+                    else "Crossref"
+                )
+
+                results.append({
+                    "type": "paper",
+                    "category": category,
+                    "title": title,
+                    "description": abstract,
+                    "url": url,
+                    "source": "Crossref",
+                    "date": date,
+                    "image": "",
+                    "video": "",
+                    "authors": ", ".join(authors),
+                    "journal": journal,
+                    "id": make_id(url, title)
+                })
+
+        except Exception as error:
+            logging.warning("Crossref error: %s", error)
+
+    return results
+
+
+# =====================================================
+# دریافت مقالات PubMed
+# مناسب‌تر برای پژوهش‌های زیست‌پزشکی و پزشکی
+# =====================================================
+
+def fetch_pubmed():
+
+    results = []
+
+    queries = {
+        "هوش مصنوعی": "artificial intelligence",
+        "مهندسی کامپیوتر": "computer science",
+        "برق": "electrical engineering",
+        "رباتیک": "robotics"
+    }
+
+    for category, query in queries.items():
+
+        try:
+            search_response = SESSION.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+                params={
+                    "db": "pubmed",
+                    "term": query,
+                    "retmax": 5,
+                    "sort": "date",
+                    "retmode": "json"
+                },
+                timeout=REQUEST_TIMEOUT
+            )
+
+            search_response.raise_for_status()
+
+            ids = search_response.json().get(
+                "esearchresult", {}
+            ).get("idlist", [])
+
+            if not ids:
+                continue
+
+            summary_response = SESSION.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+                params={
+                    "db": "pubmed",
+                    "id": ",".join(ids),
+                    "retmode": "json"
+                },
+                timeout=REQUEST_TIMEOUT
+            )
+
+            summary_response.raise_for_status()
+
+            data = summary_response.json().get("result", {})
+
+            for article_id in ids:
+
+                item = data.get(article_id, {})
+
+                title = clean_text(item.get("title", ""))
+
+                if not title:
+                    continue
+
+                url = (
+                    "https://pubmed.ncbi.nlm.nih.gov/"
+                    + article_id
+                    + "/"
+                )
+
+                authors = [
+                    author.get("name", "")
+                    for author in item.get("authors", [])[:5]
+                ]
+
+                results.append({
+                    "type": "paper",
+                    "category": category,
+                    "title": title,
+                    "description": "",
+                    "url": url,
+                    "source": "PubMed",
+                    "date": item.get("pubdate", ""),
+                    "image": "",
+                    "video": "",
+                    "authors": ", ".join(authors),
+                    "journal": item.get("fulljournalname", "PubMed"),
+                    "id": make_id(url, title)
+                })
+
+        except Exception as error:
+            logging.warning("PubMed error: %s", error)
+
+    return results
+
+
+# =====================================================
+# دریافت مقالات Semantic Scholar
+# در صورت داشتن API Key
+# =====================================================
+
+def fetch_semantic_scholar():
+
+    results = []
+
+    if not SEMANTIC_SCHOLAR_API_KEY:
+        logging.info(
+            "Semantic Scholar skipped: API key not configured."
+        )
+        return results
+
+    for category, keywords in CATEGORIES.items():
+
+        try:
+            response = SESSION.get(
+                "https://api.semanticscholar.org/graph/v1/paper/search",
+                params={
+                    "query": keywords[0],
+                    "limit": 5,
+                    "fields": (
+                        "title,abstract,year,authors,"
+                        "url,venue,publicationDate"
+                    )
+                },
+                headers={
+                    "x-api-key": SEMANTIC_SCHOLAR_API_KEY
+                },
+                timeout=REQUEST_TIMEOUT
+            )
+
+            response.raise_for_status()
+
+            for item in response.json().get("data", []):
+
+                title = clean_text(item.get("title", ""))
+                abstract = clean_text(item.get("abstract", ""))
+
+                if not title:
+                    continue
+
+                if not is_relevant(title, abstract, category):
+                    continue
+
+                authors = [
+                    author.get("name", "")
+                    for author in item.get("authors", [])[:5]
+                ]
+
+                url = item.get("url", "")
+
+                results.append({
+                    "type": "paper",
+                    "category": category,
+                    "title": title,
+                    "description": abstract,
+                    "url": url,
+                    "source": "Semantic Scholar",
+                    "date": item.get("publicationDate", "")
+                            or str(item.get("year", "")),
+                    "image": "",
+                    "video": "",
+                    "authors": ", ".join(authors),
+                    "journal": item.get("venue", "Semantic Scholar"),
+                    "id": make_id(url, title)
+                })
+
+        except Exception as error:
+            logging.warning(
+                "Semantic Scholar error: %s",
+                error
+            )
+
+    return results
+
+
+# =====================================================
+# استخراج تصویر و ویدئو از صفحه مطلب
+# =====================================================
+
+def extract_page_media(url):
+
+    if not url:
+        return "", ""
+
+    try:
+        response = SESSION.get(
+            url,
+            timeout=REQUEST_TIMEOUT
         )
 
         response.raise_for_status()
 
         soup = BeautifulSoup(
-            response.text[:2_000_000],
+            response.text,
             "html.parser"
         )
 
-        # اولویت تصاویر اصلی مقاله
+        image_url = ""
+        video_url = ""
 
-        selectors = [
-            'meta[property="og:image"]',
-            'meta[property="og:image:url"]',
-            'meta[name="twitter:image"]'
+        image_meta_names = [
+            "og:image",
+            "og:image:url",
+            "twitter:image"
         ]
 
-        for selector in selectors:
+        for name in image_meta_names:
 
-            tag = soup.select_one(selector)
+            tag = soup.find(
+                "meta",
+                attrs={"property": name}
+            )
 
-            if tag and tag.get("content"):
-
-                image_url = urljoin(
-                    response.url,
-                    tag["content"]
+            if not tag:
+                tag = soup.find(
+                    "meta",
+                    attrs={"name": name}
                 )
 
-                if valid_image_url(image_url):
+            if tag and tag.get("content"):
+                candidate = tag["content"]
 
-                    result["image"] = image_url
-
+                if valid_media_url(candidate):
+                    image_url = candidate
                     break
 
-        # استخراج ویدئو
+        if not image_url:
+
+            image = soup.find("article")
+
+            if image:
+                image = image.find("img")
+
+            if not image:
+                image = soup.find("img")
+
+            if image:
+                candidate = (
+                    image.get("src")
+                    or image.get("data-src")
+                    or ""
+                )
+
+                if valid_media_url(candidate):
+                    image_url = candidate
 
         video_tag = soup.find("video")
 
@@ -391,60 +956,36 @@ def extract_page_media(page_url):
 
             source = video_tag.find("source")
 
-            if source and source.get("src"):
+            if source:
+                video_url = source.get("src", "")
 
-                result["video"] = urljoin(
-                    response.url,
-                    source["src"]
-                )
+            if not video_url:
+                video_url = video_tag.get("src", "")
 
-            elif video_tag.get("src"):
+        if video_url:
+            video_url = urljoin(url, video_url)
 
-                result["video"] = urljoin(
-                    response.url,
-                    video_tag["src"]
-                )
-
-        # استخراج ویدئوی Open Graph
-
-        if not result["video"]:
-
-            video_tag = soup.find(
-                "meta",
-                property=re.compile(r"og:video")
-            )
-
-            if video_tag and video_tag.get("content"):
-
-                result["video"] = urljoin(
-                    response.url,
-                    video_tag["content"]
-                )
-
-        return result
+        return image_url, video_url
 
     except Exception as error:
+        logging.warning("Page media extraction failed: %s", error)
 
-        print("Page media error:", error)
-
-        return result
+    return "", ""
 
 
 # =====================================================
-# دانلود و اعتبارسنجی عکس
+# دانلود و بررسی تصویر
 # =====================================================
 
 def download_image(url):
 
-    if not valid_image_url(url):
+    if not valid_media_url(url):
         return None
 
     try:
-
-        response = requests.get(
+        response = SESSION.get(
             url,
-            headers=HEADERS,
-            timeout=30,
+            timeout=REQUEST_TIMEOUT,
             stream=True
         )
 
@@ -457,30 +998,22 @@ def download_image(url):
         if not content_type.startswith("image/"):
             return None
 
-        content_length = int(
-            response.headers.get("Content-Length", 0)
-        )
-
-        if content_length > MAX_IMAGE_SIZE:
-            return None
-
         data = bytearray()
 
-        for chunk in response.iter_content(65536):
+        for chunk in response.iter_content(8192):
 
-            if chunk:
+            if not chunk:
+                continue
 
-                data.extend(chunk)
+            data.extend(chunk)
 
-                if len(data) > MAX_IMAGE_SIZE:
-                    return None
-
-        if not data:
-            return None
-
-        # بررسی ابعاد و نسبت تصویر
+            if len(data) > MAX_IMAGE_SIZE:
+                return None
 
         image = Image.open(BytesIO(data))
+        image.verify()
+
+        image = Image.open(BytesIO(data)).convert("RGB")
 
         width, height = image.size
 
@@ -492,18 +1025,12 @@ def download_image(url):
         if ratio < 0.5 or ratio > 2.5:
             return None
 
-        image.verify()
-
-        # تبدیل به JPEG برای سازگاری بهتر تلگرام
-
-        image = Image.open(BytesIO(data)).convert("RGB")
-
         output = BytesIO()
 
         image.save(
             output,
             format="JPEG",
-            quality=88
+            quality=85
         )
 
         output.seek(0)
@@ -511,27 +1038,24 @@ def download_image(url):
         return output
 
     except Exception as error:
+        logging.warning("Image download failed: %s", error)
 
-        print("Image rejected:", error)
-
-        return None
+    return None
 
 
 # =====================================================
-# دانلود ویدئو
+# دانلود ویدئوی مستقیم
 # =====================================================
 
 def download_video(url):
 
-    if not url:
+    if not url or not valid_media_url(url):
         return None
 
     try:
-
-        response = requests.get(
+        response = SESSION.get(
             url,
-            headers=HEADERS,
-            timeout=45,
+            timeout=REQUEST_TIMEOUT,
             stream=True
         )
 
@@ -544,136 +1068,248 @@ def download_video(url):
         if not content_type.startswith("video/"):
             return None
 
-        content_length = int(
-            response.headers.get("Content-Length", 0)
-        )
+        data = BytesIO()
 
-        if content_length > MAX_VIDEO_SIZE:
-            return None
+        for chunk in response.iter_content(1024 * 64):
 
-        data = bytearray()
+            if not chunk:
+                continue
 
-        for chunk in response.iter_content(65536):
+            data.write(chunk)
 
-            if chunk:
+            if data.tell() > MAX_VIDEO_SIZE:
+                return None
 
-                data.extend(chunk)
+        data.seek(0)
 
-                if len(data) > MAX_VIDEO_SIZE:
-                    return None
-
-        if not data:
-            return None
-
-        return BytesIO(data)
+        return data
 
     except Exception as error:
+        logging.warning("Video download failed: %s", error)
 
-        print("Video download error:", error)
-
-        return None
+    return None
 
 
 # =====================================================
-# ارسال متن به تلگرام
+# ساخت پیام خبر
 # =====================================================
 
-def send_text(text):
+def build_news_message(item):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    response = requests.post(
-        url,
-        data={
-            "chat_id": CHANNEL_ID,
-            "text": text[:4000],
-            "disable_web_page_preview": True
-        },
-        timeout=35
+    title = shorten(
+        translate_to_persian(item["title"]),
+        150
     )
 
-    response.raise_for_status()
+    description = shorten(
+        translate_to_persian(item.get("description", "")),
+        230
+    )
 
-    result = response.json()
+    category = html.escape(item["category"])
+    source = html.escape(item["source"])
+    date = html.escape(item.get("date", ""))
 
-    if not result.get("ok"):
+    message = (
+        "📰 <b>خبر فناوری و مهندسی</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"📌 <b>{html.escape(title)}</b>\n\n"
+    )
 
-        raise RuntimeError(
-            result.get("description")
+    if description:
+        message += (
+            f"📝 {html.escape(description)}\n\n"
         )
 
+    message += (
+        f"🏷 <b>حوزه:</b> {category}\n"
+        f"📰 <b>منبع:</b> {source}\n"
+        f"📅 <b>تاریخ:</b> {date}\n\n"
+        f"🔗 <a href=\"{html.escape(item['url'], quote=True)}\">"
+        "مشاهده خبر اصلی</a>\n"
+        "━━━━━━━━━━━━━━\n"
+        "🌐 <b>جنوب | اخبار علم و فناوری</b>"
+    )
+
+    return message
+
 
 # =====================================================
-# ارسال عکس
+# ساخت پیام مقاله
 # =====================================================
 
-def send_photo(text, image):
+def build_paper_message(item):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    title = shorten(
+        translate_to_persian(item["title"]),
+        150
+    )
+
+    description = shorten(
+        translate_to_persian(item.get("description", "")),
+        230
+    )
+
+    category = html.escape(item["category"])
+    source = html.escape(item["source"])
+    date = html.escape(item.get("date", ""))
+
+    authors = shorten(
+        item.get("authors", ""),
+        100
+    )
+
+    journal = shorten(
+        item.get("journal", ""),
+        70
+    )
+
+    message = (
+        "📚 <b>مقاله علمی و پژوهشی</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"📌 <b>{html.escape(title)}</b>\n\n"
+    )
+
+    if description:
+        message += (
+            f"📝 <b>چکیده:</b>\n"
+            f"{html.escape(description)}\n\n"
+        )
+
+    if authors:
+        message += (
+            f"👥 <b>نویسندگان:</b> "
+            f"{html.escape(authors)}\n"
+        )
+
+    message += (
+        f"🏛 <b>نشریه/پایگاه:</b> "
+        f"{html.escape(journal)}\n"
+        f"🏷 <b>حوزه:</b> {category}\n"
+        f"🔎 <b>نمایه/منبع:</b> {source}\n"
+        f"📅 <b>تاریخ:</b> {date}\n\n"
+        f"🔗 <a href=\"{html.escape(item['url'], quote=True)}\">"
+        "مشاهده مقاله</a>\n"
+        "━━━━━━━━━━━━━━\n"
+        "🌐 <b>جنوب | پژوهش و فناوری</b>"
+    )
+
+    return message
+
+
+# =====================================================
+# ارسال به تلگرام
+# =====================================================
+
+def telegram_request(method, data=None, files=None):
+
+    url = (
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    )
 
     response = requests.post(
         url,
-        data={
-            "chat_id": CHANNEL_ID,
-            "caption": text[:1000]
-        },
-        files={
-            "photo": ("jonob.jpg", image, "image/jpeg")
-        },
+        data=data,
+        files=files,
         timeout=60
     )
 
-    response.raise_for_status()
+    try:
+        result = response.json()
+    except Exception:
+        result = {}
 
-    result = response.json()
-
-    if not result.get("ok"):
-
+    if not response.ok or not result.get("ok"):
         raise RuntimeError(
-            result.get("description")
+            f"Telegram API error: {result}"
         )
 
+    return result
 
-# =====================================================
-# ارسال ویدئو
-# =====================================================
 
-def send_video(text, video):
+def send_text(message):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
-
-    response = requests.post(
-        url,
+    telegram_request(
+        "sendMessage",
         data={
             "chat_id": CHANNEL_ID,
-            "caption": text[:1000],
+            "text": message[:4000],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }
+    )
+
+
+def send_photo(photo, caption):
+
+    telegram_request(
+        "sendPhoto",
+        data={
+            "chat_id": CHANNEL_ID,
+            "caption": caption[:1000],
+            "parse_mode": "HTML"
+        },
+        files={
+            "photo": ("jonob.jpg", photo, "image/jpeg")
+        }
+    )
+
+
+def send_video(video, caption):
+
+    telegram_request(
+        "sendVideo",
+        data={
+            "chat_id": CHANNEL_ID,
+            "caption": caption[:1000],
+            "parse_mode": "HTML",
             "supports_streaming": True
         },
         files={
             "video": ("jonob.mp4", video, "video/mp4")
-        },
-        timeout=120
+        }
     )
 
-    response.raise_for_status()
 
-    result = response.json()
+# =====================================================
+# انتشار یک مطلب
+# =====================================================
 
-    if not result.get("ok"):
+def publish_item(item):
 
-        raise RuntimeError(
-            result.get("description")
+    if item["type"] == "news":
+        message = build_news_message(item)
+    else:
+        message = build_paper_message(item)
+
+    image_url = item.get("image", "")
+    video_url = item.get("video", "")
+
+    # اگر RSS تصویر نداشت، صفحه اصلی مطلب بررسی می‌شود.
+    if not image_url and not video_url:
+        page_image, page_video = extract_page_media(
+            item.get("url", "")
         )
 
+        image_url = page_image
+        video_url = page_video
 
-# =====================================================
-# ارسال هوشمند رسانه
-# =====================================================
+    # اولویت با تصویر مرتبط است.
+    if image_url:
 
-def send_telegram(text, image_url="", video_url=""):
+        photo = download_image(image_url)
 
-    # ابتدا ویدئو
+        if photo:
 
+            try:
+                send_photo(photo, message)
+                logging.info("Photo post published: %s", item["title"])
+                return True
+
+            except Exception as error:
+                logging.warning("Photo sending failed: %s", error)
+
+    # اگر تصویر نبود، ویدئوی مستقیم بررسی می‌شود.
     if video_url:
 
         video = download_video(video_url)
@@ -681,984 +1317,198 @@ def send_telegram(text, image_url="", video_url=""):
         if video:
 
             try:
-
-                send_video(text, video)
-
-                print("Video sent successfully")
-
-                return
+                send_video(video, message)
+                logging.info("Video post published: %s", item["title"])
+                return True
 
             except Exception as error:
+                logging.warning("Video sending failed: %s", error)
 
-                print("Video sending failed:", error)
+    # اگر رسانه قابل استفاده نبود، فقط متن ارسال می‌شود.
+    try:
+        send_text(message)
+        logging.info("Text post published: %s", item["title"])
+        return True
 
-    # سپس تصویر
-
-    if image_url:
-
-        image = download_image(image_url)
-
-        if image:
-
-            try:
-
-                send_photo(text, image)
-
-                print("Photo sent successfully")
-
-                return
-
-            except Exception as error:
-
-                print("Photo sending failed:", error)
-
-    # در صورت نبود رسانه، فقط متن
-
-    send_text(text)
-
-    print("Text sent successfully")
+    except Exception as error:
+        logging.error("Text sending failed: %s", error)
+        return False
 
 
 # =====================================================
-# استخراج چکیده OpenAlex
+# حذف مطالب تکراری
 # =====================================================
 
-def extract_abstract_openalex(inverted):
+def remove_duplicates(items, published):
 
-    if not isinstance(inverted, dict):
-        return ""
+    unique = []
+    seen = set()
 
-    words = {}
+    for item in items:
 
-    for word, positions in inverted.items():
+        item_id = item.get("id")
 
-        for position in positions:
-            words[position] = word
-
-    return " ".join(
-        words[i] for i in sorted(words)
-    )
-
-
-# =====================================================
-# افزودن نتیجه
-# =====================================================
-
-def add_result(
-    results,
-    source,
-    title,
-    abstract,
-    url,
-    authors="",
-    date="",
-    doi="",
-    image="",
-    video=""
-):
-
-    title = clean_text(title)
-
-    abstract = clean_text(abstract)
-
-    if not title or not url:
-        return
-
-    category = classify(title, abstract)
-
-    if not category:
-        return
-
-    key = doi.lower().strip() if doi else url.strip()
-
-    if not key:
-        return
-
-    results.append({
-
-        "id": key,
-
-        "source": source,
-
-        "title": title,
-
-        "abstract": abstract,
-
-        "url": url,
-
-        "authors": authors,
-
-        "date": date,
-
-        "doi": doi,
-
-        "category": category,
-
-        "image": image,
-
-        "video": video
-
-    })
-
-
-# =====================================================
-# دریافت RSS
-# =====================================================
-
-def fetch_rss(results):
-
-    for source, feed_url in RSS_SOURCES.items():
-
-        try:
-
-            response = requests.get(
-                feed_url,
-                headers=HEADERS,
-                timeout=30
+        if not item_id:
+            item_id = make_id(
+                item.get("url", ""),
+                item.get("title", "")
             )
 
-            response.raise_for_status()
+        if item_id in published or item_id in seen:
+            continue
 
-            feed = feedparser.parse(response.content)
+        seen.add(item_id)
+        item["id"] = item_id
 
-            for entry in feed.entries[:30]:
+        unique.append(item)
 
-                title = entry.get("title", "")
-
-                summary = entry.get(
-                    "summary",
-                    entry.get("description", "")
-                )
-
-                link = entry.get("link", "")
-
-                image = ""
-                video = ""
-
-                # رسانه‌های RSS
-
-                for media in entry.get("media_content", []):
-
-                    media_url = media.get("url", "")
-
-                    media_type = media.get("type", "")
-
-                    if media_type.startswith("video/"):
-
-                        video = media_url
-
-                    elif media_type.startswith("image/"):
-
-                        image = media_url
-
-                # تصویر بندانگشتی
-
-                if not image:
-
-                    thumbnails = entry.get(
-                        "media_thumbnail",
-                        []
-                    )
-
-                    if thumbnails:
-
-                        image = thumbnails[0].get("url", "")
-
-                # پیوست‌های RSS
-
-                for enclosure in entry.get("enclosures", []):
-
-                    media_url = enclosure.get(
-                        "href",
-                        enclosure.get("url", "")
-                    )
-
-                    media_type = enclosure.get("type", "")
-
-                    if media_type.startswith("video/"):
-
-                        video = media_url
-
-                    elif media_type.startswith("image/") and not image:
-
-                        image = media_url
-
-                # بررسی صفحه مقاله در صورت نبود رسانه
-
-                if not image or not video:
-
-                    media = extract_page_media(link)
-
-                    image = image or media["image"]
-
-                    video = video or media["video"]
-
-                add_result(
-                    results,
-                    source,
-                    title,
-                    summary,
-                    link,
-                    image=image,
-                    video=video
-                )
-
-        except Exception as error:
-
-            print(f"[RSS] {source}:", error)
+    return unique
 
 
 # =====================================================
-# OpenAlex
+# محدود کردن تعداد مطالب
 # =====================================================
 
-def fetch_openalex(results):
+def limit_items(items):
 
-    base = "https://api.openalex.org/works"
+    selected = []
 
-    since = (
-        datetime.now(timezone.utc)
-        - timedelta(days=DAYS_BACK)
-    ).date().isoformat()
+    news_count = {
+        category: 0 for category in CATEGORIES
+    }
 
-    for category, terms in CATEGORIES.items():
+    paper_count = {
+        category: 0 for category in CATEGORIES
+    }
 
-        try:
-
-            params = {
-
-                "search": terms[0],
-
-                "filter":
-                    f"from_publication_date:{since},type:article",
-
-                "sort": "publication_date:desc",
-
-                "per_page": 15,
-
-                "select":
-                    "id,doi,title,publication_date,"
-                    "authorships,abstract_inverted_index"
-
-            }
-
-            if OPENALEX_API_KEY:
-
-                params["api_key"] = OPENALEX_API_KEY
-
-            if CONTACT_EMAIL:
-
-                params["mailto"] = CONTACT_EMAIL
-
-            response = requests.get(
-                base,
-                params=params,
-                headers=HEADERS,
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            for work in response.json().get("results", []):
-
-                authors = ", ".join(
-
-                    a.get("author", {}).get("display_name", "")
-
-                    for a in work.get("authorships", [])[:5]
-
-                )
-
-                doi = work.get("doi") or ""
-
-                url = doi or work.get("id", "")
-
-                abstract = extract_abstract_openalex(
-                    work.get("abstract_inverted_index")
-                )
-
-                add_result(
-                    results,
-                    "OpenAlex",
-                    work.get("title", ""),
-                    abstract,
-                    url,
-                    authors,
-                    work.get("publication_date", ""),
-                    doi
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[OpenAlex] {category}:", error)
-
-
-# =====================================================
-# Crossref
-# =====================================================
-
-def fetch_crossref(results):
-
-    since = (
-        datetime.now(timezone.utc)
-        - timedelta(days=DAYS_BACK)
-    ).strftime("%Y-%m-%d")
-
-    for category, terms in CATEGORIES.items():
-
-        try:
-
-            params = {
-
-                "query": terms[0],
-
-                "filter":
-                    f"from-pub-date:{since},type:journal-article",
-
-                "sort": "published",
-
-                "order": "desc",
-
-                "rows": 12
-
-            }
-
-            if CONTACT_EMAIL:
-
-                params["mailto"] = CONTACT_EMAIL
-
-            response = requests.get(
-                "https://api.crossref.org/works",
-                params=params,
-                headers=HEADERS,
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            works = response.json().get(
-                "message", {}
-            ).get("items", [])
-
-            for work in works:
-
-                title = (work.get("title") or [""])[0]
-
-                abstract = clean_text(
-                    work.get("abstract", "")
-                )
-
-                authors = ", ".join(
-
-                    " ".join(
-                        x for x in [
-                            author.get("given"),
-                            author.get("family")
-                        ]
-                        if x
-                    )
-
-                    for author in work.get("author", [])[:5]
-
-                )
-
-                doi = work.get("DOI", "")
-
-                url = work.get("URL") or (
-                    f"https://doi.org/{doi}"
-                    if doi else ""
-                )
-
-                date_parts = (
-                    work.get("published", {})
-                    .get("date-parts", [[]])[0]
-                )
-
-                date = (
-                    "-".join(map(str, date_parts))
-                    if date_parts else ""
-                )
-
-                add_result(
-                    results,
-                    "Crossref",
-                    title,
-                    abstract,
-                    url,
-                    authors,
-                    date,
-                    doi
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[Crossref] {category}:", error)
-
-
-# =====================================================
-# PubMed
-# =====================================================
-
-def fetch_pubmed(results):
-
-    queries = [
-
-        '"biomedical engineering" OR "medical device" OR biosensor',
-
-        '"medical imaging" AND (engineering OR algorithm)',
-
-        '"neural engineering" OR "brain computer interface"'
-
+    # ابتدا اخبار و مقالات را جدا می‌کنیم.
+    news = [
+        item for item in items
+        if item.get("type") == "news"
     ]
 
-    for query in queries:
+    papers = [
+        item for item in items
+        if item.get("type") == "paper"
+    ]
 
-        try:
+    # انتخاب اخبار
+    for item in news:
 
-            search = requests.get(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
-                params={
-                    "db": "pubmed",
-                    "term": query,
-                    "retmax": 12,
-                    "sort": "date",
-                    "retmode": "json",
-                    "datetype": "pdat",
-                    "reldate": DAYS_BACK
-                },
-                headers=HEADERS,
-                timeout=25
-            )
+        category = item["category"]
 
-            search.raise_for_status()
+        if news_count.get(category, 0) >= MAX_NEWS_PER_CATEGORY:
+            continue
 
-            ids = search.json().get(
-                "esearchresult", {}
-            ).get("idlist", [])
+        selected.append(item)
+        news_count[category] += 1
 
-            if not ids:
-                continue
+    # انتخاب مقالات
+    for item in papers:
 
-            fetch = requests.get(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-                params={
-                    "db": "pubmed",
-                    "id": ",".join(ids),
-                    "retmode": "xml"
-                },
-                headers=HEADERS,
-                timeout=35
-            )
+        category = item["category"]
 
-            fetch.raise_for_status()
+        if paper_count.get(category, 0) >= MAX_PAPERS_PER_CATEGORY:
+            continue
 
-            root = ET.fromstring(fetch.text)
+        selected.append(item)
+        paper_count[category] += 1
 
-            for article in root.findall(".//PubmedArticle"):
-
-                title_node = article.find(".//ArticleTitle")
-
-                title = (
-                    "".join(title_node.itertext())
-                    if title_node is not None else ""
-                )
-
-                abstract = " ".join(
-
-                    "".join(x.itertext())
-
-                    for x in article.findall(
-                        ".//Abstract/AbstractText"
-                    )
-
-                )
-
-                pmid = article.findtext(
-                    ".//PMID",
-                    default=""
-                )
-
-                date = article.findtext(
-                    ".//PubDate/Year",
-                    default=""
-                )
-
-                authors = []
-
-                for author in article.findall(".//Author")[:5]:
-
-                    name = " ".join(filter(None, [
-
-                        author.findtext("ForeName"),
-
-                        author.findtext("LastName")
-
-                    ]))
-
-                    if name:
-                        authors.append(name)
-
-                url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
-
-                add_result(
-                    results,
-                    "PubMed",
-                    title,
-                    abstract,
-                    url,
-                    ", ".join(authors),
-                    date
-                )
-
-            time.sleep(0.5)
-
-        except Exception as error:
-
-            print("[PubMed]:", error)
+    return selected[:MAX_POSTS_PER_RUN]
 
 
 # =====================================================
-# Semantic Scholar
-# =====================================================
-
-def fetch_semantic_scholar(results):
-
-    if not SEMANTIC_SCHOLAR_API_KEY:
-
-        print("[Semantic Scholar] API Key تنظیم نشده.")
-
-        return
-
-    for category, terms in CATEGORIES.items():
-
-        try:
-
-            response = requests.get(
-                "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={
-                    "query": terms[0],
-                    "limit": 10,
-                    "fields": "title,abstract,authors,year,externalIds,url"
-                },
-                headers={
-                    **HEADERS,
-                    "x-api-key": SEMANTIC_SCHOLAR_API_KEY
-                },
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            for paper in response.json().get("data", []):
-
-                authors = ", ".join(
-                    a.get("name", "")
-                    for a in paper.get("authors", [])[:5]
-                )
-
-                doi = (
-                    paper.get("externalIds") or {}
-                ).get("DOI", "")
-
-                add_result(
-                    results,
-                    "Semantic Scholar",
-                    paper.get("title", ""),
-                    paper.get("abstract", ""),
-                    paper.get("url", ""),
-                    authors,
-                    str(paper.get("year", "")),
-                    doi
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[Semantic Scholar] {category}:", error)
-
-
-# =====================================================
-# IEEE Xplore
-# =====================================================
-
-def fetch_ieee(results):
-
-    if not IEEE_API_KEY:
-
-        print("[IEEE Xplore] API Key تنظیم نشده.")
-
-        return
-
-    for category, terms in CATEGORIES.items():
-
-        try:
-
-            response = requests.get(
-                "https://ieeexploreapi.ieee.org/api/v1/search/articles",
-                params={
-                    "apikey": IEEE_API_KEY,
-                    "format": "json",
-                    "max_records": 10,
-                    "start_record": 1,
-                    "sort_order": "desc",
-                    "sort_field": "publication_year",
-                    "querytext": terms[0]
-                },
-                headers=HEADERS,
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            for paper in response.json().get("articles", []):
-
-                doi = paper.get("doi", "")
-
-                url = paper.get("html_url") or (
-                    f"https://doi.org/{doi}"
-                    if doi else ""
-                )
-
-                authors = ", ".join(
-                    a.get("full_name", "")
-                    for a in paper.get(
-                        "authors", {}
-                    ).get("authors", [])[:5]
-                )
-
-                add_result(
-                    results,
-                    "IEEE Xplore",
-                    paper.get("title", ""),
-                    paper.get("abstract", ""),
-                    url,
-                    authors,
-                    str(paper.get("publication_year", "")),
-                    doi
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[IEEE Xplore] {category}:", error)
-
-
-# =====================================================
-# Springer Nature
-# =====================================================
-
-def fetch_springer(results):
-
-    if not SPRINGER_API_KEY:
-
-        print("[Springer] API Key تنظیم نشده.")
-
-        return
-
-    for category, terms in CATEGORIES.items():
-
-        try:
-
-            response = requests.get(
-                "https://api.springernature.com/meta/v2/json",
-                params={
-                    "q": terms[0],
-                    "api_key": SPRINGER_API_KEY,
-                    "p": 10
-                },
-                headers=HEADERS,
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            for paper in response.json().get("records", []):
-
-                doi = paper.get("doi", "")
-
-                url = (
-                    paper.get("url", [{}])[0].get("value", "")
-                    if paper.get("url") else ""
-                )
-
-                authors = ", ".join(
-                    paper.get("creators", [])[:5]
-                )
-
-                add_result(
-                    results,
-                    "Springer Nature",
-                    paper.get("title", ""),
-                    paper.get("abstract", ""),
-                    url,
-                    authors,
-                    paper.get("publicationDate", ""),
-                    doi
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[Springer] {category}:", error)
-
-
-# =====================================================
-# CORE
-# =====================================================
-
-def fetch_core(results):
-
-    if not CORE_API_KEY:
-
-        print("[CORE] API Key تنظیم نشده.")
-
-        return
-
-    for category, terms in CATEGORIES.items():
-
-        try:
-
-            response = requests.get(
-                "https://api.core.ac.uk/v3/search/works",
-                params={
-                    "q": terms[0],
-                    "limit": 10
-                },
-                headers={
-                    **HEADERS,
-                    "Authorization": f"Bearer {CORE_API_KEY}"
-                },
-                timeout=30
-            )
-
-            response.raise_for_status()
-
-            for paper in response.json().get("results", []):
-
-                authors = ", ".join(
-                    a.get("name", "")
-                    for a in paper.get("authors", [])[:5]
-                )
-
-                urls = paper.get("sourceFulltextUrls") or []
-
-                url = paper.get("downloadUrl") or (
-                    urls[0] if urls else ""
-                )
-
-                add_result(
-                    results,
-                    "CORE",
-                    paper.get("title", ""),
-                    paper.get("abstract", ""),
-                    url,
-                    authors,
-                    str(paper.get("yearPublished", ""))
-                )
-
-            time.sleep(1)
-
-        except Exception as error:
-
-            print(f"[CORE] {category}:", error)
-
-
-# =====================================================
-# ساخت پیام کوتاه
-# =====================================================
-
-def build_message(item):
-
-    title, abstract = translate_pair(
-        item["title"],
-        item["abstract"]
-    )
-
-    if not title:
-        title = item["title"]
-
-    if not abstract:
-        abstract = "چکیده در منبع موجود نیست."
-
-    # محدودیت چکیده
-    abstract = shorten(abstract, 300)
-
-    # محدودیت عنوان
-    title = shorten(title, 180)
-
-    authors = shorten(
-        item.get("authors") or "ذکر نشده",
-        80
-    )
-
-    date = shorten(
-        item.get("date") or "ذکر نشده",
-        25
-    )
-
-    source = shorten(
-        item.get("source") or "نامشخص",
-        45
-    )
-
-    message = (
-
-        f"{item['category']}\n\n"
-
-        f"📄 مقاله پژوهشی جدید\n\n"
-
-        f"📌 {title}\n\n"
-
-        f"📝 چکیده:\n{abstract}\n\n"
-
-        f"👨‍🔬 نویسندگان: {authors}\n"
-
-        f"📅 تاریخ: {date}\n"
-
-        f"🏛 منبع: {source}\n\n"
-
-        f"🔗 مطالعه مقاله:\n{item['url']}\n\n"
-
-        f"🌐 @jonobnewschannel"
-
-    )
-
-    return message
-
-
-# =====================================================
-# انتشار مقاله
-# =====================================================
-
-def publish_item(item):
-
-    image_url = item.get("image", "")
-
-    video_url = item.get("video", "")
-
-    # بررسی صفحه مقاله برای رسانه بهتر
-
-    if not image_url or not video_url:
-
-        media = extract_page_media(
-            item.get("url", "")
-        )
-
-        image_url = image_url or media["image"]
-
-        video_url = video_url or media["video"]
-
-    message = build_message(item)
-
-    # اولویت عکس است؛ ویدئو فقط در صورت وجود
-    # ویدئوی مستقیم و قابل‌دریافت ارسال می‌شود.
-
-    send_telegram(
-        message,
-        image_url=image_url,
-        video_url=video_url
-    )
-
-
-# =====================================================
-# اجرای اصلی
+# اجرای اصلی ربات
 # =====================================================
 
 def main():
 
+    if not BOT_TOKEN or not CHANNEL_ID:
+        raise RuntimeError(
+            "BOT_TOKEN or CHANNEL_ID is missing."
+        )
+
+    logging.info("Jonob bot started.")
+
     published = load_published()
 
-    results = []
+    # مرحله اول: دریافت اخبار
+    logging.info("Collecting news...")
+    news_items = fetch_news()
 
-    print("================================")
-    print("شروع ربات خبری و پژوهشی جنوب")
-    print("================================")
+    # مرحله دوم: دریافت مقالات
+    logging.info("Collecting scientific papers...")
 
-    print("دریافت RSS و arXiv...")
-    fetch_rss(results)
+    paper_items = []
 
-    print("دریافت OpenAlex...")
-    fetch_openalex(results)
+    paper_items.extend(fetch_arxiv())
+    paper_items.extend(fetch_openalex())
+    paper_items.extend(fetch_crossref())
+    paper_items.extend(fetch_pubmed())
+    paper_items.extend(fetch_semantic_scholar())
 
-    print("دریافت Crossref...")
-    fetch_crossref(results)
+    # تفکیک قطعی نوع محتوا
+    for item in news_items:
+        item["type"] = "news"
 
-    print("دریافت PubMed...")
-    fetch_pubmed(results)
+    for item in paper_items:
+        item["type"] = "paper"
 
-    print("دریافت Semantic Scholar...")
-    fetch_semantic_scholar(results)
+    all_items = news_items + paper_items
 
-    print("دریافت IEEE Xplore...")
-    fetch_ieee(results)
+    logging.info(
+        "Collected %s news and %s papers.",
+        len(news_items),
+        len(paper_items)
+    )
 
-    print("دریافت Springer...")
-    fetch_springer(results)
+    # حذف تکراری‌ها
+    all_items = remove_duplicates(
+        all_items,
+        published
+    )
 
-    print("دریافت CORE...")
-    fetch_core(results)
-
-    # حذف موارد تکراری
-
-    unique = {}
-
-    for item in results:
-
-        if item["id"] not in published:
-
-            unique[item["id"]] = item
-
-    candidates = list(unique.values())
-
-    candidates.sort(
-        key=lambda x: x.get("date", ""),
+    # جدیدترین مطالب در اولویت
+    all_items.sort(
+        key=lambda item: item.get("date", ""),
         reverse=True
     )
 
-    print("تعداد موارد جدید:", len(candidates))
+    # محدودیت انتشار
+    selected = limit_items(all_items)
 
-    count = 0
+    logging.info(
+        "Selected %s posts for publishing.",
+        len(selected)
+    )
 
-    for item in candidates:
+    successful = 0
 
-        if count >= MAX_NEWS_PER_RUN:
-            break
+    for item in selected:
 
         try:
+            success = publish_item(item)
 
-            print("در حال انتشار:", item["title"])
+            if success:
+                published.add(item["id"])
+                successful += 1
 
-            publish_item(item)
-
-            published.add(item["id"])
-
-            save_published(published)
-
-            count += 1
-
-            print("منتشر شد:", count)
-
+            # فاصله بین ارسال‌ها
             time.sleep(3)
 
         except Exception as error:
+            logging.error(
+                "Publishing error: %s",
+                error
+            )
 
-            print("خطای انتشار:", error)
+    save_published(published)
 
-            time.sleep(2)
-
-    print("================================")
-    print("پایان اجرای ربات جنوب")
-    print("تعداد منتشرشده:", count)
-    print("================================")
+    logging.info(
+        "Jonob finished. Published %s posts.",
+        successful
+    )
 
 
 if __name__ == "__main__":
-
     main()
