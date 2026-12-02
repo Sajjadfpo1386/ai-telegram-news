@@ -161,16 +161,48 @@ def shorten(text, limit=250):
 
 
 def translate_to_persian(text):
-    """
-    ترجمه متن به فارسی با MyMemory.
-    اگر سرویس ترجمه در دسترس نباشد، متن اصلی برگردانده می‌شود.
-    """
 
     if not text:
         return ""
 
+    text = clean_text(text)
+
+    # اگر متن از قبل فارسی است، ترجمه نکن
+    if re.search(r"[\u0600-\u06FF]", text):
+        return text
+
     text = text[:450]
 
+    # سرویس اول: Google Translate
+    try:
+        response = SESSION.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={
+                "client": "gtx",
+                "sl": "en",
+                "tl": "fa",
+                "dt": "t",
+                "q": text
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        translated = "".join(
+            part[0]
+            for part in data[0]
+            if part and part[0]
+        )
+
+        if translated and translated.strip():
+            return translated.strip()
+
+    except Exception as error:
+        logging.warning("Google translation failed: %s", error)
+
+    # سرویس دوم: MyMemory
     try:
         response = SESSION.get(
             "https://api.mymemory.translated.net/get",
@@ -178,25 +210,31 @@ def translate_to_persian(text):
                 "q": text,
                 "langpair": "en|fa"
             },
-            timeout=REQUEST_TIMEOUT
+            timeout=20
         )
 
+        response.raise_for_status()
         data = response.json()
 
-        translated = data.get("responseData", {}).get(
-            "translatedText", ""
-        )
+        translated = data.get(
+            "responseData", {}
+        ).get("translatedText", "")
 
         translated = html.unescape(translated)
 
-        if translated and "MYMEMORY WARNING" not in translated:
-            return translated
+        if (
+            translated
+            and "MYMEMORY WARNING" not in translated
+            and translated.strip()
+        ):
+            return translated.strip()
 
     except Exception as error:
-        logging.warning("Translation error: %s", error)
+        logging.warning("MyMemory translation failed: %s", error)
+
+    logging.error("All translation services failed.")
 
     return text
-
 
 def get_date(item):
     try:
