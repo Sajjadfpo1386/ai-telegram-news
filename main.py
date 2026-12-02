@@ -2,6 +2,7 @@ import os
 import json
 import html
 import re
+import time
 import requests
 import feedparser
 from deep_translator import GoogleTranslator
@@ -10,6 +11,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 
 DB_FILE = "published.json"
+
+# حداکثر تعداد خبر در هر اجرا
+MAX_NEWS_PER_RUN = 10
 
 NEWS_SOURCES = {
     "NASA": "https://www.nasa.gov/rss/dyn/breaking_news.rss",
@@ -40,14 +44,30 @@ def clean_text(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def translate(text):
-    if not text:
-        return ""
+def translate_news(title, summary):
+    separator = "JONOOB_SPLIT_92741"
+
+    original = title + "\n" + separator + "\n" + summary
+
     try:
-        return translator.translate(text[:4000])
+        translated = translator.translate(original)
+
+        if not translated or separator not in translated:
+            raise ValueError("ساختار ترجمه نامعتبر است")
+
+        fa_title, fa_summary = translated.split(separator, 1)
+
+        fa_title = fa_title.strip()
+        fa_summary = fa_summary.strip()
+
+        if not fa_title:
+            raise ValueError("عنوان ترجمه نشده است")
+
+        return fa_title, fa_summary
+
     except Exception as error:
         print("خطای ترجمه:", error)
-        return text
+        return None, None
 
 
 def send_to_telegram(message):
@@ -72,11 +92,16 @@ def send_to_telegram(message):
 
 
 def collect_news():
+
     published = load_published()
     new_published = list(published)
+
     published_count = 0
 
     for source, rss_url in NEWS_SOURCES.items():
+
+        if published_count >= MAX_NEWS_PER_RUN:
+            break
 
         print("بررسی منبع:", source)
 
@@ -86,6 +111,7 @@ def collect_news():
                 timeout=30,
                 headers={"User-Agent": "Mozilla/5.0"}
             )
+
             response.raise_for_status()
 
             feed = feedparser.parse(response.content)
@@ -96,7 +122,11 @@ def collect_news():
 
         print("تعداد اخبار دریافت‌شده:", len(feed.entries))
 
-        for item in reversed(feed.entries):
+        # خبرهای جدیدتر در اولویت
+        for item in feed.entries:
+
+            if published_count >= MAX_NEWS_PER_RUN:
+                break
 
             news_id = item.get("id") or item.get("link")
 
@@ -104,16 +134,28 @@ def collect_news():
                 continue
 
             title = clean_text(item.get("title", ""))
+
             summary = clean_text(
                 item.get("summary", item.get("description", ""))
             )
+
             link = item.get("link", "")
 
             if not title or not link:
                 continue
 
-            fa_title = translate(title)
-            fa_summary = translate(summary[:1500])
+            print("در حال ترجمه:", title)
+
+            fa_title, fa_summary = translate_news(
+                title,
+                summary[:1500]
+            )
+
+            # اگر ترجمه شکست خورد، خبر انگلیسی منتشر نشود
+            if not fa_title:
+                print("خبر به دلیل خطای ترجمه رد شد.")
+                time.sleep(2)
+                continue
 
             message = (
                 f"🔬 {fa_title}\n\n"
@@ -125,6 +167,7 @@ def collect_news():
             )
 
             try:
+
                 send_to_telegram(message)
 
                 new_published.append(news_id)
@@ -132,17 +175,18 @@ def collect_news():
 
                 published_count += 1
 
+                print(
+                    "تعداد اخبار منتشرشده:",
+                    published_count
+                )
+
             except Exception as error:
                 print("خطای انتشار:", error)
-                continue
 
-            if published_count >= 3:
-                break
+            # فاصله برای جلوگیری از محدودیت ترجمه
+            time.sleep(1.2)
 
-        if published_count >= 3:
-            break
-
-    print("تعداد اخبار منتشرشده:", published_count)
+    print("تعداد نهایی اخبار منتشرشده:", published_count)
 
 
 if __name__ == "__main__":
