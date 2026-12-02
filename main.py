@@ -44,12 +44,15 @@ def send_to_telegram(message):
         timeout=30
     )
 
-    response.raise_for_status()
-
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError(result)
+        raise RuntimeError(
+            f"Telegram Error: {result.get('description')}"
+        )
+
+    print("پیام با موفقیت منتشر شد!")
+    return result
 
 
 def collect_news():
