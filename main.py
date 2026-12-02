@@ -2,13 +2,13 @@ import os
 import requests
 
 TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL = "@jonobnewschannel"
+CHANNEL = "-1006039065807"
 
-url = f"https://api.telegram.org/bot{TOKEN}/getChat"
+url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-response = requests.get(
-    url,
-    params={"chat_id": CHANNEL}
-)
+response = requests.post(url, data={
+    "chat_id": CHANNEL,
+    "text": "🚀 تست اتصال ربات اخبار جنوب با موفقیت انجام شد!"
+})
 
 print(response.json())
