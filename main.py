@@ -34,7 +34,7 @@ NEWS_SOURCES = {
 }
 
 # =====================================
-# فیلتر تخصصی مهندسی برق
+# کلمات کلیدی مهندسی برق
 # =====================================
 
 KEYWORDS = [
@@ -62,7 +62,6 @@ KEYWORDS = [
     "microelectronics",
     "transistor",
     "chip design",
-    "integrated photonics",
     "signal processing",
     "digital signal processing",
     "image processing",
@@ -92,9 +91,7 @@ KEYWORDS = [
     "energy storage",
     "artificial intelligence in power",
     "machine learning in power",
-    "neural network circuit",
     "hardware acceleration",
-    "quantum electronics",
     "power semiconductor",
 ]
 
@@ -132,7 +129,7 @@ def clean_text(text):
 
 
 # =====================================
-# تشخیص ارتباط خبر با مهندسی برق
+# فیلتر اخبار مهندسی برق
 # =====================================
 
 def is_electrical_news(title, summary):
@@ -179,7 +176,9 @@ def translate_text(text):
         data = response.json()
 
         if data.get("responseStatus") != 200:
-            raise Exception(data.get("responseDetails"))
+            raise Exception(
+                data.get("responseDetails", "خطای ترجمه")
+            )
 
         translated = data.get(
             "responseData", {}
@@ -201,7 +200,12 @@ def translate_news(title, summary):
 
     try:
 
+        print("ترجمه عنوان...")
+
         fa_title = translate_text(title)
+
+        print("ترجمه خلاصه...")
+
         fa_summary = translate_text(summary[:350])
 
         if not fa_title:
@@ -217,7 +221,7 @@ def translate_news(title, summary):
 
 
 # =====================================
-# استخراج اطلاعات رسانه از صفحه مقاله
+# استخراج عکس و فیلم از صفحه مقاله
 # =====================================
 
 class MediaParser(HTMLParser):
@@ -251,6 +255,7 @@ class MediaParser(HTMLParser):
                 "og:image:url",
                 "twitter:image"
             ]:
+
                 self.images.append(content)
 
             if key in [
@@ -258,6 +263,7 @@ class MediaParser(HTMLParser):
                 "og:video:url",
                 "og:video:secure_url"
             ]:
+
                 self.videos.append(content)
 
         if tag == "video":
@@ -281,7 +287,11 @@ class MediaParser(HTMLParser):
 
         if tag == "img":
 
-            src = attrs.get("src")
+            src = (
+                attrs.get("src")
+                or attrs.get("data-src")
+                or attrs.get("data-original")
+            )
 
             if src:
                 self.images.append(src)
@@ -304,26 +314,26 @@ def get_rss_media(item):
             continue
 
         media_type = media.get("type", "").lower()
+        path = urlparse(url).path.lower()
 
-        if "video" in media_type:
+        if "video" in media_type or path.endswith(
+            (".mp4", ".webm", ".mov", ".m4v")
+        ):
+
             videos.append(url)
 
-        elif "image" in media_type:
+        elif "image" in media_type or path.endswith(
+            (".jpg", ".jpeg", ".png", ".webp")
+        ):
+
             images.append(url)
-
-        else:
-
-            path = urlparse(url).path.lower()
-
-            if path.endswith((".mp4", ".webm", ".mov")):
-                videos.append(url)
-
-            elif path.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                images.append(url)
 
     for enclosure in item.get("enclosures", []):
 
-        url = enclosure.get("href") or enclosure.get("url", "")
+        url = (
+            enclosure.get("href")
+            or enclosure.get("url", "")
+        )
 
         media_type = enclosure.get("type", "").lower()
 
@@ -343,7 +353,6 @@ def get_rss_media(item):
         if url:
             images.append(url)
 
-    # ویدئو اولویت دارد
     if videos:
         return "video", videos[0]
 
@@ -354,18 +363,19 @@ def get_rss_media(item):
 
 
 # =====================================
-# استخراج رسانه از صفحه اصلی مقاله
+# استخراج رسانه از صفحه مقاله
 # =====================================
 
 def get_article_media(item, article_url):
 
-    print("بررسی رسانه‌های مقاله...")
+    print("بررسی رسانه مقاله...")
 
-    # ابتدا RSS
     media_type, media_url = get_rss_media(item)
 
     if media_url:
+
         print("رسانه از RSS پیدا شد.")
+
         return media_type, urljoin(article_url, media_url)
 
     try:
@@ -382,20 +392,20 @@ def get_article_media(item, article_url):
 
         parser.feed(response.text)
 
-        # اولویت با ویدئوی مستقیم
         for url in parser.videos:
 
             url = urljoin(article_url, url)
 
             path = urlparse(url).path.lower()
 
-            if path.endswith((".mp4", ".webm", ".mov", ".m4v")):
+            if path.endswith(
+                (".mp4", ".webm", ".mov", ".m4v")
+            ):
 
                 print("ویدئو پیدا شد.")
 
                 return "video", url
 
-        # سپس تصویر اصلی مقاله
         for url in parser.images:
 
             url = urljoin(article_url, url)
@@ -406,7 +416,7 @@ def get_article_media(item, article_url):
                 (".jpg", ".jpeg", ".png", ".webp")
             ):
 
-                print("تصویر مقاله پیدا شد.")
+                print("تصویر پیدا شد.")
 
                 return "photo", url
 
@@ -414,7 +424,7 @@ def get_article_media(item, article_url):
 
         print("خطای استخراج رسانه:", error)
 
-    print("رسانه‌ای پیدا نشد.")
+    print("رسانه پیدا نشد.")
 
     return None, None
 
@@ -456,7 +466,7 @@ def download_media(media_url, media_type):
 
         content = bytearray()
 
-        for chunk in response.iter_content(1024 * 64):
+        for chunk in response.iter_content(65536):
 
             if not chunk:
                 continue
@@ -484,7 +494,10 @@ def download_media(media_url, media_type):
 
 def send_message(message):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendMessage"
+    )
 
     response = requests.post(
         url,
@@ -510,7 +523,10 @@ def send_message(message):
 
 def send_photo(photo_data, caption):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendPhoto"
+    )
 
     response = requests.post(
         url,
@@ -538,7 +554,10 @@ def send_photo(photo_data, caption):
 
 def send_video(video_data, caption):
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendVideo"
+    )
 
     response = requests.post(
         url,
@@ -589,7 +608,9 @@ def publish_news(item, title, summary, source, link):
     )
 
     if not fa_title:
+
         print("خبر به دلیل خطای ترجمه رد شد.")
+
         return False
 
     message = create_message(
@@ -616,9 +637,11 @@ def publish_news(item, title, summary, source, link):
             try:
 
                 if media_type == "photo":
+
                     send_photo(media_data, message)
 
                 elif media_type == "video":
+
                     send_video(media_data, message)
 
                 return True
@@ -627,7 +650,6 @@ def publish_news(item, title, summary, source, link):
 
                 print("خطای ارسال رسانه:", error)
 
-    # اگر رسانه پیدا نشد، خبر متنی منتشر شود
     try:
 
         send_message(message)
@@ -642,7 +664,7 @@ def publish_news(item, title, summary, source, link):
 
 
 # =====================================
-# دریافت و فیلتر اخبار
+# دریافت و بررسی اخبار
 # =====================================
 
 def collect_news():
@@ -676,7 +698,7 @@ def collect_news():
 
         except Exception as error:
 
-            print("خطای دریافت منبع:", error)
+            print("خطای دریافت خبر:", error)
 
             continue
 
@@ -687,7 +709,10 @@ def collect_news():
             if published_count >= MAX_NEWS_PER_RUN:
                 break
 
-            news_id = item.get("id") or item.get("link")
+            news_id = (
+                item.get("id")
+                or item.get("link")
+            )
 
             if not news_id:
                 continue
@@ -713,7 +738,6 @@ def collect_news():
 
             print("\nبررسی خبر:", title)
 
-            # فیلتر تخصصی مهندسی برق
             if not is_electrical_news(title, summary):
 
                 print("خبر مرتبط با مهندسی برق نیست.")
@@ -758,6 +782,4 @@ def collect_news():
 # =====================================
 
 if __name__ == "__main__":
-
     collect_news()
-```
