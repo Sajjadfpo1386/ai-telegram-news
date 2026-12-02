@@ -1,9 +1,8 @@
-name: AI Telegram News
+name: Jonob Science and News Bot
 
 on:
   schedule:
     - cron: '*/15 * * * *'
-
   workflow_dispatch:
 
 permissions:
@@ -11,11 +10,9 @@ permissions:
 
 jobs:
   publish-news:
-
     runs-on: ubuntu-latest
 
     steps:
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -27,33 +24,22 @@ jobs:
       - name: Install requirements
         run: pip install -r requirements.txt
 
-      - name: Run news bot
+      - name: Run Jonob Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           SEMANTIC_SCHOLAR_API_KEY: ${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
-          IEEE_API_KEY: ${{ secrets.IEEE_API_KEY }}
-          SPRINGER_API_KEY: ${{ secrets.SPRINGER_API_KEY }}
-          CORE_API_KEY: ${{ secrets.CORE_API_KEY }}
-
           CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL }}
-
-          MAX_NEWS_PER_RUN: 10
-          DAYS_BACK: 7
-
         run: python main.py
 
-      - name: Save published news
+      - name: Save published posts
         run: |
-
           git config user.name "Jonob News Bot"
-
           git config user.email "news-bot@users.noreply.github.com"
-
           git add published.json
-
+          git diff --cached --quiet || git commit -m "Update published posts"
+          git push
           git diff --cached --quiet || git commit -m "Update published news"
 
           git push
