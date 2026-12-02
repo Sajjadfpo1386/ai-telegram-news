@@ -3,13 +3,15 @@ import re
 import json
 import time
 import html
-import mimetypes
 import requests
 import feedparser
 import xml.etree.ElementTree as ET
 
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
+from bs4 import BeautifulSoup
+from PIL import Image
 
 
 # =====================================================
@@ -29,21 +31,20 @@ SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
 IEEE_API_KEY = os.getenv("IEEE_API_KEY", "")
 SPRINGER_API_KEY = os.getenv("SPRINGER_API_KEY", "")
 CORE_API_KEY = os.getenv("CORE_API_KEY", "")
-
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "")
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; JonobResearchBot/1.0)"
-}
-
-TRANSLATION_URL = "https://api.mymemory.translated.net/get"
 
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 MAX_VIDEO_SIZE = 45 * 1024 * 1024
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; JonobResearchBot/2.0)"
+}
+
+TRANSLATION_URL = "https://api.mymemory.translated.net/get"
+
 
 # =====================================================
-# دسته‌بندی
+# دسته‌بندی موضوعات
 # =====================================================
 
 CATEGORIES = {
@@ -150,18 +151,22 @@ RSS_SOURCES = {
 def load_published():
 
     try:
+
         with open(DB_FILE, "r", encoding="utf-8") as file:
+
             data = json.load(file)
 
             return set(data if isinstance(data, list) else [])
 
     except (FileNotFoundError, json.JSONDecodeError):
+
         return set()
 
 
 def save_published(items):
 
     with open(DB_FILE, "w", encoding="utf-8") as file:
+
         json.dump(
             sorted(items),
             file,
@@ -177,13 +182,26 @@ def save_published(items):
 def clean_text(value):
 
     value = re.sub(r"<[^>]+>", " ", value or "")
+
     value = html.unescape(value)
 
     return re.sub(r"\s+", " ", value).strip()
 
 
+def shorten(text, limit):
+
+    text = clean_text(text)
+
+    if len(text) <= limit:
+        return text
+
+    shortened = text[:limit].rsplit(" ", 1)[0]
+
+    return shortened.rstrip(" ,.;:-") + "..."
+
+
 # =====================================================
-# دسته‌بندی مقالات
+# تشخیص دسته مقاله
 # =====================================================
 
 def classify(title, abstract=""):
@@ -209,7 +227,7 @@ def classify(title, abstract=""):
 
 
 # =====================================================
-# ترجمه
+# ترجمه انگلیسی به فارسی
 # =====================================================
 
 def translate_text(text):
@@ -221,7 +239,7 @@ def translate_text(text):
 
     chunks = [
         text[i:i + 350]
-        for i in range(0, min(len(text), 1200), 350)
+        for i in range(0, min(len(text), 1000), 350)
     ]
 
     output = []
@@ -269,14 +287,49 @@ def translate_pair(title, abstract):
     fa_title = translate_text(title)
 
     fa_abstract = translate_text(
-        (abstract or "")[:1000]
+        (abstract or "")[:650]
     )
 
     return fa_title, fa_abstract
 
 
 # =====================================================
-# استخراج تصویر و ویدئو از صفحه مقاله
+# بررسی اعتبار آدرس تصویر
+# =====================================================
+
+def valid_image_url(url):
+
+    if not url:
+        return False
+
+    url = url.lower()
+
+    blocked_words = [
+        "logo",
+        "icon",
+        "avatar",
+        "favicon",
+        "banner",
+        "advertisement",
+        "advert",
+        "sprite",
+        "tracking",
+        "pixel",
+        "placeholder",
+        "loading"
+    ]
+
+    if any(word in url for word in blocked_words):
+        return False
+
+    if not url.startswith(("http://", "https://")):
+        return False
+
+    return True
+
+
+# =====================================================
+# استخراج عکس و فیلم از صفحه مقاله
 # =====================================================
 
 def extract_page_media(page_url):
@@ -300,104 +353,175 @@ def extract_page_media(page_url):
 
         response.raise_for_status()
 
-        content = response.text[:2_000_000]
+        soup = BeautifulSoup(
+            response.text[:2_000_000],
+            "html.parser"
+        )
 
-        # تصویر Open Graph
-        image_patterns = [
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image',
-            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image'
+        # اولویت تصاویر اصلی مقاله
+
+        selectors = [
+            'meta[property="og:image"]',
+            'meta[property="og:image:url"]',
+            'meta[name="twitter:image"]'
         ]
 
-        for pattern in image_patterns:
+        for selector in selectors:
 
-            match = re.search(
-                pattern,
-                content,
-                re.IGNORECASE
-            )
+            tag = soup.select_one(selector)
 
-            if match:
+            if tag and tag.get("content"):
 
-                result["image"] = urljoin(
+                image_url = urljoin(
                     response.url,
-                    html.unescape(match.group(1))
+                    tag["content"]
                 )
 
-                break
+                if valid_image_url(image_url):
 
-        # ویدئو Open Graph
-        video_patterns = [
-            r'<meta[^>]+property=["\']og:video:url["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+property=["\']og:video["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video'
-        ]
+                    result["image"] = image_url
 
-        for pattern in video_patterns:
+                    break
 
-            match = re.search(
-                pattern,
-                content,
-                re.IGNORECASE
-            )
+        # استخراج ویدئو
 
-            if match:
+        video_tag = soup.find("video")
+
+        if video_tag:
+
+            source = video_tag.find("source")
+
+            if source and source.get("src"):
 
                 result["video"] = urljoin(
                     response.url,
-                    html.unescape(match.group(1))
+                    source["src"]
                 )
 
-                break
+            elif video_tag.get("src"):
 
-        # بررسی تگ video
+                result["video"] = urljoin(
+                    response.url,
+                    video_tag["src"]
+                )
+
+        # استخراج ویدئوی Open Graph
+
         if not result["video"]:
 
-            match = re.search(
-                r'<video[^>]+src=["\']([^"\']+)',
-                content,
-                re.IGNORECASE
+            video_tag = soup.find(
+                "meta",
+                property=re.compile(r"og:video")
             )
 
-            if match:
+            if video_tag and video_tag.get("content"):
 
                 result["video"] = urljoin(
                     response.url,
-                    html.unescape(match.group(1))
+                    video_tag["content"]
                 )
 
-        # بررسی تصویر اصلی صفحه
-        if not result["image"]:
-
-            match = re.search(
-                r'<img[^>]+src=["\']([^"\']+)',
-                content,
-                re.IGNORECASE
-            )
-
-            if match:
-
-                candidate = urljoin(
-                    response.url,
-                    html.unescape(match.group(1))
-                )
-
-                if candidate.startswith("http"):
-                    result["image"] = candidate
+        return result
 
     except Exception as error:
 
-        print("Page media extraction error:", error)
+        print("Page media error:", error)
 
-    return result
+        return result
 
 
 # =====================================================
-# دریافت فایل رسانه از اینترنت
+# دانلود و اعتبارسنجی عکس
 # =====================================================
 
-def download_media(url, media_type):
+def download_image(url):
+
+    if not valid_image_url(url):
+        return None
+
+    try:
+
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            timeout=30,
+            stream=True
+        )
+
+        response.raise_for_status()
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        if not content_type.startswith("image/"):
+            return None
+
+        content_length = int(
+            response.headers.get("Content-Length", 0)
+        )
+
+        if content_length > MAX_IMAGE_SIZE:
+            return None
+
+        data = bytearray()
+
+        for chunk in response.iter_content(65536):
+
+            if chunk:
+
+                data.extend(chunk)
+
+                if len(data) > MAX_IMAGE_SIZE:
+                    return None
+
+        if not data:
+            return None
+
+        # بررسی ابعاد و نسبت تصویر
+
+        image = Image.open(BytesIO(data))
+
+        width, height = image.size
+
+        if width < 300 or height < 180:
+            return None
+
+        ratio = width / height
+
+        if ratio < 0.5 or ratio > 2.5:
+            return None
+
+        image.verify()
+
+        # تبدیل به JPEG برای سازگاری بهتر تلگرام
+
+        image = Image.open(BytesIO(data)).convert("RGB")
+
+        output = BytesIO()
+
+        image.save(
+            output,
+            format="JPEG",
+            quality=88
+        )
+
+        output.seek(0)
+
+        return output
+
+    except Exception as error:
+
+        print("Image rejected:", error)
+
+        return None
+
+
+# =====================================================
+# دانلود ویدئو
+# =====================================================
+
+def download_video(url):
 
     if not url:
         return None
@@ -407,76 +531,45 @@ def download_media(url, media_type):
         response = requests.get(
             url,
             headers=HEADERS,
-            stream=True,
-            timeout=35
+            timeout=45,
+            stream=True
         )
 
         response.raise_for_status()
 
         content_type = response.headers.get(
-            "Content-Type",
-            ""
+            "Content-Type", ""
         ).lower()
 
-        if media_type == "photo":
-
-            if not content_type.startswith("image/"):
-                return None
-
-            limit = MAX_IMAGE_SIZE
-
-        else:
-
-            if not (
-                content_type.startswith("video/")
-                or "application/octet-stream" in content_type
-            ):
-                return None
-
-            limit = MAX_VIDEO_SIZE
+        if not content_type.startswith("video/"):
+            return None
 
         content_length = int(
             response.headers.get("Content-Length", 0)
         )
 
-        if content_length > limit:
-            print("Media file is too large.")
+        if content_length > MAX_VIDEO_SIZE:
             return None
 
         data = bytearray()
 
-        for chunk in response.iter_content(1024 * 64):
+        for chunk in response.iter_content(65536):
 
-            if not chunk:
-                continue
+            if chunk:
 
-            data.extend(chunk)
+                data.extend(chunk)
 
-            if len(data) > limit:
-                print("Media download exceeded size limit.")
-                return None
+                if len(data) > MAX_VIDEO_SIZE:
+                    return None
 
         if not data:
             return None
 
-        extension = mimetypes.guess_extension(
-            content_type.split(";")[0]
-        )
-
-        if not extension:
-            extension = ".jpg" if media_type == "photo" else ".mp4"
-
-        filename = (
-            "jonob_image" + extension
-            if media_type == "photo"
-            else "jonob_video" + extension
-        )
-
-        return filename, bytes(data)
+        return BytesIO(data)
 
     except Exception as error:
 
-        print("Media download error:", error)
+        print("Video download error:", error)
 
         return None
 
@@ -489,54 +582,34 @@ def send_text(text):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    # محدودیت پیام تلگرام حدود 4096 کاراکتر است.
-    chunks = []
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHANNEL_ID,
+            "text": text[:4000],
+            "disable_web_page_preview": True
+        },
+        timeout=35
+    )
 
-    while len(text) > 4000:
+    response.raise_for_status()
 
-        split_at = text.rfind("\n", 0, 4000)
+    result = response.json()
 
-        if split_at < 1000:
-            split_at = 4000
+    if not result.get("ok"):
 
-        chunks.append(text[:split_at])
-
-        text = text[split_at:].strip()
-
-    if text:
-        chunks.append(text)
-
-    for chunk in chunks:
-
-        response = requests.post(
-            url,
-            data={
-                "chat_id": CHANNEL_ID,
-                "text": chunk,
-                "disable_web_page_preview": True
-            },
-            timeout=35
+        raise RuntimeError(
+            result.get("description")
         )
 
-        response.raise_for_status()
-
-        result = response.json()
-
-        if not result.get("ok"):
-            raise RuntimeError(result.get("description"))
-
-        time.sleep(1)
-
 
 # =====================================================
-# ارسال عکس به تلگرام
+# ارسال عکس
 # =====================================================
 
-def send_photo(text, media):
+def send_photo(text, image):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-
-    filename, content = media
 
     response = requests.post(
         url,
@@ -545,7 +618,7 @@ def send_photo(text, media):
             "caption": text[:1000]
         },
         files={
-            "photo": (filename, content)
+            "photo": ("jonob.jpg", image, "image/jpeg")
         },
         timeout=60
     )
@@ -555,22 +628,19 @@ def send_photo(text, media):
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError(result.get("description"))
 
-    # ارسال ادامه متن
-    if len(text) > 1000:
-        send_text(text[1000:])
+        raise RuntimeError(
+            result.get("description")
+        )
 
 
 # =====================================================
-# ارسال ویدئو به تلگرام
+# ارسال ویدئو
 # =====================================================
 
-def send_video(text, media):
+def send_video(text, video):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
-
-    filename, content = media
 
     response = requests.post(
         url,
@@ -580,7 +650,7 @@ def send_video(text, media):
             "supports_streaming": True
         },
         files={
-            "video": (filename, content)
+            "video": ("jonob.mp4", video, "video/mp4")
         },
         timeout=120
     )
@@ -590,10 +660,10 @@ def send_video(text, media):
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError(result.get("description"))
 
-    if len(text) > 1000:
-        send_text(text[1000:])
+        raise RuntimeError(
+            result.get("description")
+        )
 
 
 # =====================================================
@@ -602,13 +672,11 @@ def send_video(text, media):
 
 def send_telegram(text, image_url="", video_url=""):
 
-    # اولویت با ویدئو
+    # ابتدا ویدئو
+
     if video_url:
 
-        video = download_media(
-            video_url,
-            "video"
-        )
+        video = download_video(video_url)
 
         if video:
 
@@ -616,7 +684,7 @@ def send_telegram(text, image_url="", video_url=""):
 
                 send_video(text, video)
 
-                print("Video published.")
+                print("Video sent successfully")
 
                 return
 
@@ -624,21 +692,19 @@ def send_telegram(text, image_url="", video_url=""):
 
                 print("Video sending failed:", error)
 
-    # در صورت نبود ویدئو یا خطا، عکس
+    # سپس تصویر
+
     if image_url:
 
-        photo = download_media(
-            image_url,
-            "photo"
-        )
+        image = download_image(image_url)
 
-        if photo:
+        if image:
 
             try:
 
-                send_photo(text, photo)
+                send_photo(text, image)
 
-                print("Photo published.")
+                print("Photo sent successfully")
 
                 return
 
@@ -646,14 +712,15 @@ def send_telegram(text, image_url="", video_url=""):
 
                 print("Photo sending failed:", error)
 
-    # در نهایت ارسال متن
+    # در صورت نبود رسانه، فقط متن
+
     send_text(text)
 
-    print("Text published.")
+    print("Text sent successfully")
 
 
 # =====================================================
-# بازسازی چکیده OpenAlex
+# استخراج چکیده OpenAlex
 # =====================================================
 
 def extract_abstract_openalex(inverted):
@@ -674,7 +741,7 @@ def extract_abstract_openalex(inverted):
 
 
 # =====================================================
-# افزودن خبر یا مقاله
+# افزودن نتیجه
 # =====================================================
 
 def add_result(
@@ -691,6 +758,7 @@ def add_result(
 ):
 
     title = clean_text(title)
+
     abstract = clean_text(abstract)
 
     if not title or not url:
@@ -709,15 +777,25 @@ def add_result(
     results.append({
 
         "id": key,
+
         "source": source,
+
         "title": title,
+
         "abstract": abstract,
+
         "url": url,
+
         "authors": authors,
+
         "date": date,
+
         "doi": doi,
+
         "category": category,
+
         "image": image,
+
         "video": video
 
     })
@@ -757,19 +835,24 @@ def fetch_rss(results):
                 image = ""
                 video = ""
 
-                # دریافت رسانه از Media RSS
+                # رسانه‌های RSS
+
                 for media in entry.get("media_content", []):
 
                     media_url = media.get("url", "")
+
                     media_type = media.get("type", "")
 
                     if media_type.startswith("video/"):
+
                         video = media_url
 
                     elif media_type.startswith("image/"):
+
                         image = media_url
 
                 # تصویر بندانگشتی
+
                 if not image:
 
                     thumbnails = entry.get(
@@ -778,9 +861,11 @@ def fetch_rss(results):
                     )
 
                     if thumbnails:
+
                         image = thumbnails[0].get("url", "")
 
-                # فایل‌های پیوست
+                # پیوست‌های RSS
+
                 for enclosure in entry.get("enclosures", []):
 
                     media_url = enclosure.get(
@@ -791,18 +876,22 @@ def fetch_rss(results):
                     media_type = enclosure.get("type", "")
 
                     if media_type.startswith("video/"):
+
                         video = media_url
 
                     elif media_type.startswith("image/") and not image:
+
                         image = media_url
 
-                # استخراج از صفحه اصلی
+                # بررسی صفحه مقاله در صورت نبود رسانه
+
                 if not image or not video:
 
-                    page_media = extract_page_media(link)
+                    media = extract_page_media(link)
 
-                    image = image or page_media["image"]
-                    video = video or page_media["video"]
+                    image = image or media["image"]
+
+                    video = video or media["video"]
 
                 add_result(
                     results,
@@ -849,15 +938,16 @@ def fetch_openalex(results):
 
                 "select":
                     "id,doi,title,publication_date,"
-                    "authorships,abstract_inverted_index,"
-                    "primary_location"
+                    "authorships,abstract_inverted_index"
 
             }
 
             if OPENALEX_API_KEY:
+
                 params["api_key"] = OPENALEX_API_KEY
 
             if CONTACT_EMAIL:
+
                 params["mailto"] = CONTACT_EMAIL
 
             response = requests.get(
@@ -872,8 +962,11 @@ def fetch_openalex(results):
             for work in response.json().get("results", []):
 
                 authors = ", ".join(
+
                     a.get("author", {}).get("display_name", "")
+
                     for a in work.get("authorships", [])[:5]
+
                 )
 
                 doi = work.get("doi") or ""
@@ -933,6 +1026,7 @@ def fetch_crossref(results):
             }
 
             if CONTACT_EMAIL:
+
                 params["mailto"] = CONTACT_EMAIL
 
             response = requests.get(
@@ -967,6 +1061,7 @@ def fetch_crossref(results):
                     )
 
                     for author in work.get("author", [])[:5]
+
                 )
 
                 doi = work.get("DOI", "")
@@ -1073,11 +1168,19 @@ def fetch_pubmed(results):
                 )
 
                 abstract = " ".join(
+
                     "".join(x.itertext())
-                    for x in article.findall(".//Abstract/AbstractText")
+
+                    for x in article.findall(
+                        ".//Abstract/AbstractText"
+                    )
+
                 )
 
-                pmid = article.findtext(".//PMID", default="")
+                pmid = article.findtext(
+                    ".//PMID",
+                    default=""
+                )
 
                 date = article.findtext(
                     ".//PubDate/Year",
@@ -1089,8 +1192,11 @@ def fetch_pubmed(results):
                 for author in article.findall(".//Author")[:5]:
 
                     name = " ".join(filter(None, [
+
                         author.findtext("ForeName"),
+
                         author.findtext("LastName")
+
                     ]))
 
                     if name:
@@ -1122,7 +1228,9 @@ def fetch_pubmed(results):
 def fetch_semantic_scholar(results):
 
     if not SEMANTIC_SCHOLAR_API_KEY:
+
         print("[Semantic Scholar] API Key تنظیم نشده.")
+
         return
 
     for category, terms in CATEGORIES.items():
@@ -1181,7 +1289,9 @@ def fetch_semantic_scholar(results):
 def fetch_ieee(results):
 
     if not IEEE_API_KEY:
+
         print("[IEEE Xplore] API Key تنظیم نشده.")
+
         return
 
     for category, terms in CATEGORIES.items():
@@ -1246,7 +1356,9 @@ def fetch_ieee(results):
 def fetch_springer(results):
 
     if not SPRINGER_API_KEY:
+
         print("[Springer] API Key تنظیم نشده.")
+
         return
 
     for category, terms in CATEGORIES.items():
@@ -1304,7 +1416,9 @@ def fetch_springer(results):
 def fetch_core(results):
 
     if not CORE_API_KEY:
+
         print("[CORE] API Key تنظیم نشده.")
+
         return
 
     for category, terms in CATEGORIES.items():
@@ -1357,7 +1471,7 @@ def fetch_core(results):
 
 
 # =====================================================
-# ساخت پیام مقاله
+# ساخت پیام کوتاه
 # =====================================================
 
 def build_message(item):
@@ -1371,21 +1485,27 @@ def build_message(item):
         title = item["title"]
 
     if not abstract:
-        abstract = "چکیده در اطلاعات عمومی این مقاله موجود نیست."
+        abstract = "چکیده در منبع موجود نیست."
 
-    authors = (
-        item.get("authors")
-        or "در اطلاعات منبع درج نشده"
+    # محدودیت چکیده
+    abstract = shorten(abstract, 300)
+
+    # محدودیت عنوان
+    title = shorten(title, 180)
+
+    authors = shorten(
+        item.get("authors") or "ذکر نشده",
+        80
     )
 
-    date = (
-        item.get("date")
-        or "درج نشده"
+    date = shorten(
+        item.get("date") or "ذکر نشده",
+        25
     )
 
-    doi = (
-        item.get("doi")
-        or "ندارد"
+    source = shorten(
+        item.get("source") or "نامشخص",
+        45
     )
 
     message = (
@@ -1394,21 +1514,17 @@ def build_message(item):
 
         f"📄 مقاله پژوهشی جدید\n\n"
 
-        f"📌 عنوان:\n{title}\n\n"
+        f"📌 {title}\n\n"
 
         f"📝 چکیده:\n{abstract}\n\n"
 
-        f"👨‍🔬 نویسندگان: {authors[:350]}\n\n"
+        f"👨‍🔬 نویسندگان: {authors}\n"
 
-        f"📅 تاریخ انتشار: {date}\n"
+        f"📅 تاریخ: {date}\n"
 
-        f"🏛 پایگاه: {item['source']}\n"
+        f"🏛 منبع: {source}\n\n"
 
-        f"🔖 DOI: {doi}\n\n"
-
-        f"🔗 مقاله اصلی:\n{item['url']}\n\n"
-
-        f"━━━━━━━━━━━━━━\n"
+        f"🔗 مطالعه مقاله:\n{item['url']}\n\n"
 
         f"🌐 @jonobnewschannel"
 
@@ -1418,18 +1534,16 @@ def build_message(item):
 
 
 # =====================================================
-# انتشار مقاله با رسانه
+# انتشار مقاله
 # =====================================================
 
 def publish_item(item):
 
-    print("بررسی رسانه:", item["title"])
-
     image_url = item.get("image", "")
+
     video_url = item.get("video", "")
 
-    # اگر رسانه از RSS دریافت نشده باشد،
-    # صفحه اصلی مقاله بررسی می‌شود.
+    # بررسی صفحه مقاله برای رسانه بهتر
 
     if not image_url or not video_url:
 
@@ -1437,10 +1551,14 @@ def publish_item(item):
             item.get("url", "")
         )
 
-        image_url = image_url or media.get("image", "")
-        video_url = video_url or media.get("video", "")
+        image_url = image_url or media["image"]
+
+        video_url = video_url or media["video"]
 
     message = build_message(item)
+
+    # اولویت عکس است؛ ویدئو فقط در صورت وجود
+    # ویدئوی مستقیم و قابل‌دریافت ارسال می‌شود.
 
     send_telegram(
         message,
@@ -1487,13 +1605,14 @@ def main():
     print("دریافت CORE...")
     fetch_core(results)
 
-    # حذف مقالات تکراری
+    # حذف موارد تکراری
 
     unique = {}
 
     for item in results:
 
         if item["id"] not in published:
+
             unique[item["id"]] = item
 
     candidates = list(unique.values())
@@ -1514,7 +1633,7 @@ def main():
 
         try:
 
-            print("انتشار:", item["title"])
+            print("در حال انتشار:", item["title"])
 
             publish_item(item)
 
@@ -1524,7 +1643,7 @@ def main():
 
             count += 1
 
-            print("با موفقیت منتشر شد:", count)
+            print("منتشر شد:", count)
 
             time.sleep(3)
 
@@ -1534,10 +1653,10 @@ def main():
 
             time.sleep(2)
 
-    print("==============================")
+    print("================================")
     print("پایان اجرای ربات جنوب")
     print("تعداد منتشرشده:", count)
-    print("==============================")
+    print("================================")
 
 
 if __name__ == "__main__":
