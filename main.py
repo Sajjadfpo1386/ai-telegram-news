@@ -10,20 +10,21 @@ import feedparser
 import xml.etree.ElementTree as ET
 
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 
 # =========================================================
 # JONOB SCIENCE BOT
-# VERSION 7.0
+# VERSION 8.0
 # =========================================================
 
 PROJECT_NAME = "Jonob Science Bot"
-VERSION = "7.0"
+VERSION = "8.0"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@jonobnewschannel").strip() or "@jonobnewschannel"
 
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "").strip()
 
@@ -40,9 +41,13 @@ ELSEVIER_API_KEY = os.getenv("ELSEVIER_API_KEY", "").strip()
 DATA_DIR = "data"
 PUBLISHED_FILE = "published.json"
 
+# University news receives the highest publishing priority.
 MAX_POSTS_PER_RUN = 8
-MAX_NEWS_PER_CATEGORY = 1
+MAX_UNIVERSITY_NEWS_PER_RUN = 6
+MAX_GENERAL_NEWS_PER_CATEGORY = 1
 MAX_PAPERS_PER_CATEGORY = 1
+MAX_FEED_ENTRIES = 30
+MAX_NEWS_AGE_DAYS = 30
 
 REQUEST_TIMEOUT = 25
 TELEGRAM_DELAY = 2
@@ -181,66 +186,42 @@ CATEGORIES = {
 # =========================================================
 
 NEWS_FEEDS = [
-    {
-        "name": "IEEE Spectrum",
-        "url": "https://spectrum.ieee.org/feeds/feed.rss",
-    },
-    {
-        "name": "ScienceDaily Electronics",
-        "url": "https://www.sciencedaily.com/rss/matter_energy/electronics.xml",
-    },
-    {
-        "name": "ScienceDaily Artificial Intelligence",
-        "url": "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml",
-    },
-    {
-        "name": "ScienceDaily Robotics",
-        "url": "https://www.sciencedaily.com/rss/computers_math/robotics.xml",
-    },
-    {
-        "name": "NASA News",
-        "url": "https://www.nasa.gov/feed/",
-    },
-    {
-        "name": "MIT Artificial Intelligence",
-        "url": "https://news.mit.edu/rss/topic/artificial-intelligence2",
-    },
-    {
-        "name": "MIT Computer Science",
-        "url": "https://news.mit.edu/rss/topic/computer-science-and-technology",
-    },
-    {
-        "name": "MIT Robotics",
-        "url": "https://news.mit.edu/rss/topic/robotics",
-    },
-    {
-        "name": "Harvard Gazette",
-        "url": "https://news.harvard.edu/gazette/feed/",
-    },
-    {
-        "name": "Stanford News",
-        "url": "https://news.stanford.edu/feed/",
-    },
-    {
-        "name": "University of Oxford",
-        "url": "https://www.ox.ac.uk/news/rss.xml",
-    },
-    {
-        "name": "UC Berkeley News",
-        "url": "https://news.berkeley.edu/feed/",
-    },
-    {
-        "name": "ETH Zurich News",
-        "url": "https://ethz.ch/en/news-and-events/eth-news/news.rss",
-    },
-    {
-        "name": "TechXplore Robotics",
-        "url": "https://techxplore.com/rss-feed/robotics/",
-    },
-    {
-        "name": "TechXplore Technology",
-        "url": "https://techxplore.com/rss-feed/",
-    },
+    # Official university news and research feeds.
+    {"name": "MIT News", "url": "https://news.mit.edu/rss/feed", "university": True},
+    {"name": "MIT Artificial Intelligence", "url": "https://news.mit.edu/rss/topic/artificial-intelligence2", "university": True},
+    {"name": "MIT Robotics", "url": "https://news.mit.edu/rss/topic/robotics", "university": True},
+    {"name": "Harvard Gazette", "url": "https://news.harvard.edu/gazette/feed/", "university": True},
+    {"name": "Stanford News", "url": "https://news.stanford.edu/rss/index.xml", "university": True},
+    {"name": "Oxford News", "url": "https://www.ox.ac.uk/news/rss.xml", "university": True},
+    {"name": "Cambridge News", "url": "https://www.cam.ac.uk/news/feed", "university": True},
+    {"name": "UC Berkeley News", "url": "https://news.berkeley.edu/feed/", "university": True},
+    {"name": "ETH Zurich News", "url": "https://ethz.ch/en/news-and-events/eth-news/news.rss", "university": True},
+    {"name": "Yale News", "url": "https://news.yale.edu/rss.xml", "university": True},
+    {"name": "Carnegie Mellon News", "url": "https://www.cmu.edu/news/feeds/news.rss", "university": True},
+    {"name": "University of Washington News", "url": "https://www.washington.edu/news/feed/", "university": True},
+    {"name": "UCLA News", "url": "https://newsroom.ucla.edu/rss.xml", "university": True},
+    {"name": "Cornell Chronicle", "url": "https://news.cornell.edu/taxonomy/term/14242/feed", "university": True},
+    {"name": "Georgia Tech News", "url": "https://news.gatech.edu/rss/all", "university": True},
+    {"name": "Purdue University News", "url": "https://www.purdue.edu/newsroom/feed/", "university": True},
+    {"name": "University of Texas at Austin News", "url": "https://news.utexas.edu/feed/", "university": True},
+    {"name": "University of Wisconsin-Madison News", "url": "https://news.wisc.edu/feed/", "university": True},
+    {"name": "Technical University of Munich", "url": "https://www.tum.de/news.rss", "university": True},
+    {"name": "RWTH Aachen News", "url": "https://www.rwth-aachen.de/cms/root/Die-RWTH/Aktuell/~uma/Pressemitteilungen/lidx/1/?rss=1&dateid=1", "university": True},
+    {"name": "KU Leuven News", "url": "https://nieuws.kuleuven.be/en/latest-news/RSS", "university": True},
+    {"name": "Lund University News", "url": "https://www.lunduniversity.lu.se/news/rss", "university": True},
+    {"name": "Heidelberg University News", "url": "https://backend.uni-heidelberg.de/en/newsroom/3007/all/feed.xml", "university": True},
+    {"name": "Penn State News", "url": "https://www.psu.edu/news/rss/rss.xml", "university": True},
+    {"name": "Northwestern Now", "url": "https://news.northwestern.edu/feeds/allStories", "university": True},
+    {"name": "Arizona State University News", "url": "https://news.asu.edu/rss", "university": True},
+    {"name": "University of Illinois News", "url": "https://news.illinois.edu/feed/", "university": True},
+    {"name": "IEEE Spectrum", "url": "https://spectrum.ieee.org/feeds/feed.rss"},
+    {"name": "ScienceDaily Electronics", "url": "https://www.sciencedaily.com/rss/matter_energy/electronics.xml"},
+    {"name": "ScienceDaily Artificial Intelligence", "url": "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml"},
+    {"name": "ScienceDaily Robotics", "url": "https://www.sciencedaily.com/rss/computers_math/robotics.xml"},
+    {"name": "NASA News", "url": "https://www.nasa.gov/feed/"},
+    {"name": "TechXplore Robotics", "url": "https://techxplore.com/rss-feed/robotics/"},
+    {"name": "TechXplore Technology", "url": "https://techxplore.com/rss-feed/"},
+    {"name": "National Science Foundation", "url": "https://new.nsf.gov/rss/rss_www_news.xml"},
 ]
 
 
@@ -301,19 +282,17 @@ def make_id(url, title):
 def parse_date(value):
     if not value:
         return datetime.now(timezone.utc).isoformat()
-
+    raw = str(value).strip()
     try:
-        parsed = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
-        )
-
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-
-        return parsed.isoformat()
-
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except Exception:
-        return datetime.now(timezone.utc).isoformat()
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except Exception:
+            return datetime.now(timezone.utc).isoformat()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def get_json(url, params=None, headers=None):
@@ -511,7 +490,8 @@ def create_item(
     date=None,
     image=None,
     authors=None,
-    journal=None
+    journal=None,
+    university=False
 ):
     title = clean_text(title)
     description = clean_text(description)
@@ -540,6 +520,7 @@ def create_item(
         "image": image,
         "authors": authors or "",
         "journal": journal or "",
+        "university": bool(university),
     }
 
 
@@ -577,7 +558,7 @@ def fetch_news():
 
                 continue
 
-            for entry in feed.entries[:25]:
+            for entry in feed.entries[:MAX_FEED_ENTRIES]:
 
                 title = entry.get("title", "")
 
@@ -632,7 +613,8 @@ def fetch_news():
                     source=name,
                     item_type="news",
                     date=date,
-                    image=image
+                    image=image,
+                    university=feed_info.get("university", False)
                 )
 
                 if item:
@@ -647,9 +629,11 @@ def fetch_news():
 
         time.sleep(0.3)
 
+    university_count = sum(1 for item in all_items if item.get("university"))
     logger.info(
-        "Collected %s news items",
-        len(all_items)
+        "Collected %s news items (%s from universities)",
+        len(all_items),
+        university_count
     )
 
     return all_items
@@ -1449,7 +1433,8 @@ def filter_new_items(items, published):
 
     for item in items:
 
-        if item["id"] in published_set:
+        # Older bot versions sometimes stored raw URLs instead of hashes.
+        if item.get("id") in published_set or item.get("url") in published_set:
             continue
 
         new_items.append(item)
@@ -1485,62 +1470,77 @@ def sort_items(items):
 # =========================================================
 
 def select_posts(items):
+    """Prioritize official university news, then other news and papers."""
+    now = datetime.now(timezone.utc)
+    fresh_items = []
 
-    news = [
-        item for item in items
-        if item["type"] == "news"
-    ]
+    for item in items:
+        try:
+            item_date = datetime.fromisoformat(
+                item.get("date", "").replace("Z", "+00:00")
+            )
+            if item_date.tzinfo is None:
+                item_date = item_date.replace(tzinfo=timezone.utc)
+            if (now - item_date).total_seconds() / 86400 > MAX_NEWS_AGE_DAYS:
+                continue
+        except Exception:
+            pass
+        fresh_items.append(item)
 
-    papers = [
-        item for item in items
-        if item["type"] == "paper"
-    ]
-
-    news = sort_items(news)
-    papers = sort_items(papers)
+    university_news = sort_items([
+        x for x in fresh_items
+        if x.get("type") == "news" and x.get("university")
+    ])
+    general_news = sort_items([
+        x for x in fresh_items
+        if x.get("type") == "news" and not x.get("university")
+    ])
+    papers = sort_items([
+        x for x in fresh_items if x.get("type") == "paper"
+    ])
 
     selected = []
+    selected_ids = set()
 
-    news_count = {
-        category: 0
-        for category in CATEGORIES
-    }
-
-    paper_count = {
-        category: 0
-        for category in CATEGORIES
-    }
-
-    # Alternate news and research papers.
-    for item_type, collection, counters, limit in [
-        (
-            "news",
-            news,
-            news_count,
-            MAX_NEWS_PER_CATEGORY
-        ),
-        (
-            "paper",
-            papers,
-            paper_count,
-            MAX_PAPERS_PER_CATEGORY
-        )
-    ]:
-
+    def add_items(collection, limit, category_limit=None, max_per_source=None):
+        counts = {}
+        source_counts = {}
+        added = 0
         for item in collection:
-
-            category = item["category"]
-
-            if counters[category] >= limit:
+            if len(selected) >= MAX_POSTS_PER_RUN or added >= limit:
+                break
+            item_id = item.get("id")
+            if item_id in selected_ids:
                 continue
-
+            category = item.get("category", "")
+            if category_limit is not None and counts.get(category, 0) >= category_limit:
+                continue
+            source = item.get("source", "")
+            if max_per_source is not None and source_counts.get(source, 0) >= max_per_source:
+                continue
             selected.append(item)
+            selected_ids.add(item_id)
+            counts[category] = counts.get(category, 0) + 1
+            source_counts[source] = source_counts.get(source, 0) + 1
+            added += 1
 
-            counters[category] += 1
-
-    selected = sort_items(selected)
-
-    return selected[:MAX_POSTS_PER_RUN]
+    # Limit each university feed to two posts per run for source diversity.
+    add_items(
+        university_news,
+        MAX_UNIVERSITY_NEWS_PER_RUN,
+        max_per_source=2
+    )
+    add_items(
+        general_news,
+        MAX_POSTS_PER_RUN - len(selected),
+        MAX_GENERAL_NEWS_PER_CATEGORY
+    )
+    add_items(
+        papers,
+        MAX_POSTS_PER_RUN - len(selected),
+        MAX_PAPERS_PER_CATEGORY
+    )
+    return sort_items(selected)[:MAX_POSTS_PER_RUN]
 
 
 # =========================================================
@@ -1576,6 +1576,11 @@ def build_message(item):
         "🔬 <b>جنوب | دانش و فناوری</b>",
         "",
         type_label,
+        *(
+            ["🏛 <b>اخبار دانشگاهی</b>"]
+            if item.get("university")
+            else []
+        ),
         "📂 دسته: <b>{}</b>".format(
             html.escape(item["category"])
         ),
