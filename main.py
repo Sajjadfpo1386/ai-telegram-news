@@ -1,1860 +1,998 @@
+
 import os
 import re
 import json
 import time
 import html
+import random
 import logging
-import hashlib
+import mimetypes
+from io import BytesIO
+from collections import defaultdict
+from urllib.parse import quote
+
 import requests
-import feedparser
-import xml.etree.ElementTree as ET
 
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin, urlparse
-from bs4 import BeautifulSoup
+from translator import translate_text
+from categorizer import categorize
+from publisher import publish_album
+from license_checker import check_image_license
 
 
-# =========================================================
-# JONOB SCIENCE BOT
-# VERSION 8.0
-# =========================================================
-
-PROJECT_NAME = "Jonob Science Bot"
-VERSION = "8.0"
+VERSION = "2.4"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@jonobnewschannel").strip() or "@jonobnewschannel"
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@SouthGraphicsnews").strip()
 
-CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "").strip()
+TEST_MODE = os.getenv(
+    "TEST_MODE", "false"
+).strip().lower() in {"true", "1", "yes", "on"}
 
-OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "").strip()
-SEMANTIC_SCHOLAR_API_KEY = os.getenv(
-    "SEMANTIC_SCHOLAR_API_KEY", ""
-).strip()
+HISTORY_FILE = "published.json"
 
-CORE_API_KEY = os.getenv("CORE_API_KEY", "").strip()
-IEEE_API_KEY = os.getenv("IEEE_API_KEY", "").strip()
-SPRINGER_API_KEY = os.getenv("SPRINGER_API_KEY", "").strip()
-ELSEVIER_API_KEY = os.getenv("ELSEVIER_API_KEY", "").strip()
+COMMONS_URL = "https://commons.wikimedia.org/w/api.php"
 
-DATA_DIR = "data"
-PUBLISHED_FILE = "published.json"
+ALBUM_SIZE = 5
+MIN_ALBUM_SIZE = 1
 
-# University news receives the highest publishing priority.
-MAX_POSTS_PER_RUN = 8
-MAX_UNIVERSITY_NEWS_PER_RUN = 6
-MAX_GENERAL_NEWS_PER_CATEGORY = 1
-MAX_PAPERS_PER_CATEGORY = 1
-MAX_FEED_ENTRIES = 30
-MAX_NEWS_AGE_DAYS = 30
+MAX_POSTS_PER_RUN = max(
+    1, min(10, int(os.getenv("MAX_POSTS_PER_RUN", "10")))
+)
 
-REQUEST_TIMEOUT = 25
-TELEGRAM_DELAY = 2
+# تعداد جست‌وجو در هر اجرا محدود شده تا فشار به Wikimedia کم شود.
+MAX_SEARCH_TERMS_PER_RUN = 1
 
-MAX_DESCRIPTION_LENGTH = 450
+MAX_CANDIDATES_PER_QUERY = 30
+MAX_IMAGE_BYTES = 9_500_000
 
-os.makedirs(DATA_DIR, exist_ok=True)
+REQUEST_TIMEOUT = 45
+POST_DELAY_SECONDS = 3
+SEARCH_DELAY_SECONDS = 15
+DOWNLOAD_DELAY_SECONDS = 3
+DOWNLOAD_RETRIES = 4
+
+MIN_IMAGE_WIDTH = 500
+MIN_IMAGE_HEIGHT = 350
+MIN_IMAGE_AREA = 350_000
+
+MAX_PER_CATEGORY_PER_RUN = 3
+
+RATE_LIMITED = False
+
+SEARCH_TERMS = [
+    "graphic design poster",
+    "logo design",
+    "typography poster",
+    "packaging design",
+    "editorial illustration",
+    "brand identity",
+    "minimal poster",
+    "book cover design",
+    "graphic illustration",
+    "3D typography",
+    "album cover design",
+    "infographic design",
+    "print design",
+    "geometric design",
+    "visual communication",
+    "Swiss style poster",
+    "experimental typography",
+    "creative branding",
+    "modern editorial design",
+    "poster illustration",
+    "minimalist logo",
+    "graphic art",
+]
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-logger = logging.getLogger(PROJECT_NAME)
+log = logging.getLogger("south-graphics")
 
-SESSION = requests.Session()
+session = requests.Session()
 
-SESSION.headers.update({
+session.headers.update({
     "User-Agent": (
-        "JonobScienceBot/7.0 "
-        "EducationalResearchBot "
-        "(contact: {})".format(CONTACT_EMAIL or "not-provided")
-    )
+        "SouthGraphicsPublisher/2.3 "
+        "(educational graphic design image publisher; "
+        "contact: south-graphics GitHub repository)"
+    ),
+    "Accept": "application/json",
 })
 
+# ==================================================
+# TEXT HELPERS
+# ==================================================
 
-# =========================================================
-# CATEGORIES
-# =========================================================
+def clean(value):
+    text = str(value or "")
 
-CATEGORIES = {
-    "برق": [
-        "electrical engineering",
-        "electronics",
-        "electronic engineering",
-        "power system",
-        "power electronics",
-        "electrical power",
-        "smart grid",
-        "microgrid",
-        "semiconductor",
-        "integrated circuit",
-        "analog circuit",
-        "digital circuit",
-        "signal processing",
-        "communication system",
-        "wireless communication",
-        "antenna",
-        "electromagnetic",
-        "control system",
-        "electric motor",
-        "battery technology",
-        "energy storage",
-        "photovoltaic",
-        "solar cell",
-        "high voltage",
-        "circuit design",
-        "VLSI",
-    ],
+    text = re.sub(
+        r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>",
+        " ",
+        text
+    )
 
-    "مهندسی کامپیوتر": [
-        "computer engineering",
-        "computer science",
-        "software engineering",
-        "computer architecture",
-        "operating system",
-        "database",
-        "computer network",
-        "cybersecurity",
-        "network security",
-        "distributed system",
-        "cloud computing",
-        "edge computing",
-        "processor",
-        "microprocessor",
-        "GPU",
-        "CPU",
-        "programming language",
-        "software development",
-        "data structure",
-        "algorithm",
-        "quantum computing",
-        "computer vision",
-        "natural language processing",
-    ],
+    text = re.sub(r"(?s)<[^>]*>", " ", text)
 
-    "هوش مصنوعی": [
-        "artificial intelligence",
-        "machine learning",
-        "deep learning",
-        "neural network",
-        "large language model",
-        "LLM",
-        "generative AI",
-        "generative artificial intelligence",
-        "transformer model",
-        "reinforcement learning",
-        "computer vision",
-        "natural language processing",
-        "AI model",
-        "AI agent",
-        "multimodal AI",
-        "diffusion model",
-        "foundation model",
-        "speech recognition",
-        "intelligent system",
-    ],
+    for _ in range(3):
+        decoded = html.unescape(text)
 
-    "رباتیک": [
-        "robotics",
-        "robot",
-        "humanoid robot",
-        "autonomous robot",
-        "mobile robot",
-        "robot arm",
-        "robotic arm",
-        "robot manipulation",
-        "robot navigation",
-        "swarm robotics",
-        "drone",
-        "unmanned aerial vehicle",
-        "UAV",
-        "autonomous vehicle",
-        "motion planning",
-        "robot control",
-        "human robot interaction",
-        "robot perception",
-        "robot learning",
-        "soft robotics",
-    ],
-}
+        if decoded == text:
+            break
+
+        text = decoded
+
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip()
 
 
-# =========================================================
-# NEWS RSS SOURCES
-# =========================================================
+def clean_title(value):
+    title = clean(value)
 
-NEWS_FEEDS = [
-    # Official university news and research feeds.
-    {"name": "MIT News", "url": "https://news.mit.edu/rss/feed", "university": True},
-    {"name": "MIT Artificial Intelligence", "url": "https://news.mit.edu/rss/topic/artificial-intelligence2", "university": True},
-    {"name": "MIT Robotics", "url": "https://news.mit.edu/rss/topic/robotics", "university": True},
-    {"name": "Harvard Gazette", "url": "https://news.harvard.edu/gazette/feed/", "university": True},
-    {"name": "Stanford News", "url": "https://news.stanford.edu/rss/index.xml", "university": True},
-    {"name": "Oxford News", "url": "https://www.ox.ac.uk/news/rss.xml", "university": True},
-    {"name": "Cambridge News", "url": "https://www.cam.ac.uk/news/feed", "university": True},
-    {"name": "UC Berkeley News", "url": "https://news.berkeley.edu/feed/", "university": True},
-    {"name": "ETH Zurich News", "url": "https://ethz.ch/en/news-and-events/eth-news/news.rss", "university": True},
-    {"name": "Yale News", "url": "https://news.yale.edu/rss.xml", "university": True},
-    {"name": "Carnegie Mellon News", "url": "https://www.cmu.edu/news/feeds/news.rss", "university": True},
-    {"name": "University of Washington News", "url": "https://www.washington.edu/news/feed/", "university": True},
-    {"name": "UCLA News", "url": "https://newsroom.ucla.edu/rss.xml", "university": True},
-    {"name": "Cornell Chronicle", "url": "https://news.cornell.edu/taxonomy/term/14242/feed", "university": True},
-    {"name": "Georgia Tech News", "url": "https://news.gatech.edu/rss/all", "university": True},
-    {"name": "Purdue University News", "url": "https://www.purdue.edu/newsroom/feed/", "university": True},
-    {"name": "University of Texas at Austin News", "url": "https://news.utexas.edu/feed/", "university": True},
-    {"name": "University of Wisconsin-Madison News", "url": "https://news.wisc.edu/feed/", "university": True},
-    {"name": "Technical University of Munich", "url": "https://www.tum.de/news.rss", "university": True},
-    {"name": "RWTH Aachen News", "url": "https://www.rwth-aachen.de/cms/root/Die-RWTH/Aktuell/~uma/Pressemitteilungen/lidx/1/?rss=1&dateid=1", "university": True},
-    {"name": "KU Leuven News", "url": "https://nieuws.kuleuven.be/en/latest-news/RSS", "university": True},
-    {"name": "Lund University News", "url": "https://www.lunduniversity.lu.se/news/rss", "university": True},
-    {"name": "Heidelberg University News", "url": "https://backend.uni-heidelberg.de/en/newsroom/3007/all/feed.xml", "university": True},
-    {"name": "Penn State News", "url": "https://www.psu.edu/news/rss/rss.xml", "university": True},
-    {"name": "Northwestern Now", "url": "https://news.northwestern.edu/feeds/allStories", "university": True},
-    {"name": "Arizona State University News", "url": "https://news.asu.edu/rss", "university": True},
-    {"name": "University of Illinois News", "url": "https://news.illinois.edu/feed/", "university": True},
-    {"name": "IEEE Spectrum", "url": "https://spectrum.ieee.org/feeds/feed.rss"},
-    {"name": "ScienceDaily Electronics", "url": "https://www.sciencedaily.com/rss/matter_energy/electronics.xml"},
-    {"name": "ScienceDaily Artificial Intelligence", "url": "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml"},
-    {"name": "ScienceDaily Robotics", "url": "https://www.sciencedaily.com/rss/computers_math/robotics.xml"},
-    {"name": "NASA News", "url": "https://www.nasa.gov/feed/"},
-    {"name": "TechXplore Robotics", "url": "https://techxplore.com/rss-feed/robotics/"},
-    {"name": "TechXplore Technology", "url": "https://techxplore.com/rss-feed/"},
-    {"name": "National Science Foundation", "url": "https://new.nsf.gov/rss/rss_www_news.xml"},
-]
+    title = re.sub(
+        r"\.(jpg|jpeg|png|gif|webp|svg|tif|tiff|bmp)$",
+        "",
+        title,
+        flags=re.IGNORECASE
+    )
+
+    title = title.replace("_", " ")
+
+    return re.sub(r"\s+", " ", title).strip(" -_.")
 
 
-# =========================================================
-# RESEARCH SEARCH TERMS
-# =========================================================
+def translate_safely(value):
+    value = clean(value)
 
-RESEARCH_QUERIES = {
-    "برق": (
-        '"electrical engineering" OR electronics OR '
-        '"power systems" OR "signal processing"'
-    ),
-
-    "مهندسی کامپیوتر": (
-        '"computer engineering" OR "computer science" OR '
-        '"software engineering" OR "computer architecture"'
-    ),
-
-    "هوش مصنوعی": (
-        '"artificial intelligence" OR "machine learning" OR '
-        '"deep learning" OR "large language model"'
-    ),
-
-    "رباتیک": (
-        'robotics OR "autonomous robot" OR '
-        '"robot manipulation" OR "robot learning"'
-    ),
-}
-
-
-# =========================================================
-# GENERAL HELPERS
-# =========================================================
-
-def clean_text(value):
     if not value:
         return ""
 
-    value = html.unescape(str(value))
-
-    soup = BeautifulSoup(value, "html.parser")
-
-    value = soup.get_text(" ", strip=True)
-
-    value = re.sub(r"\s+", " ", value)
-
-    return value.strip()
-
-
-def make_id(url, title):
-    source = url or title
-
-    return hashlib.sha256(
-        source.encode("utf-8")
-    ).hexdigest()
-
-
-def parse_date(value):
-    if not value:
-        return datetime.now(timezone.utc).isoformat()
-    raw = str(value).strip()
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except Exception:
-        try:
-            parsed = parsedate_to_datetime(raw)
-        except Exception:
-            return datetime.now(timezone.utc).isoformat()
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        return clean(translate_text(value))
+
+    except Exception as exc:
+        log.warning("Translation failed: %s", exc)
+        return ""
 
 
-def get_json(url, params=None, headers=None):
+# ==================================================
+# HISTORY
+# ==================================================
+
+def load_history():
     try:
-        response = SESSION.get(
-            url,
-            params=params,
-            headers=headers,
-            timeout=REQUEST_TIMEOUT
-        )
-
-        response.raise_for_status()
-
-        return response.json()
-
-    except Exception as error:
-        logger.warning("GET JSON failed [%s]: %s", url, error)
-
-        return None
-
-
-def get_text(url, params=None):
-    try:
-        response = SESSION.get(
-            url,
-            params=params,
-            timeout=REQUEST_TIMEOUT
-        )
-
-        response.raise_for_status()
-
-        return response.text
-
-    except Exception as error:
-        logger.warning("GET failed [%s]: %s", url, error)
-
-        return None
-
-
-def classify_category(title, description=""):
-    text = (
-        str(title) + " " + str(description)
-    ).lower()
-
-    scores = {}
-
-    for category, keywords in CATEGORIES.items():
-
-        score = 0
-
-        for keyword in keywords:
-
-            if keyword.lower() in text:
-                score += 1
-
-        scores[category] = score
-
-    best_category = max(
-        scores,
-        key=scores.get
-    )
-
-    if scores[best_category] == 0:
-        return None
-
-    return best_category
-
-
-def is_relevant(title, description=""):
-    return classify_category(title, description) is not None
-
-
-def load_published():
-    if not os.path.exists(PUBLISHED_FILE):
-        return []
-
-    try:
-        with open(
-            PUBLISHED_FILE,
-            "r",
-            encoding="utf-8"
-        ) as file:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
 
-            if isinstance(data, list):
-                return data
+        if isinstance(data, list):
+            return set(data)
 
-            return []
+        return set()
 
-    except Exception as error:
-        logger.warning("Could not read published.json: %s", error)
+    except FileNotFoundError:
+        return set()
 
-        return []
+    except Exception as exc:
+        log.warning("Could not read history: %s", exc)
+        return set()
 
 
-def save_published(items):
+def save_history(history):
+    temporary_file = HISTORY_FILE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(
+            sorted(history),
+            file,
+            ensure_ascii=False,
+            indent=2
+        )
+
+    os.replace(temporary_file, HISTORY_FILE)
+
+
+# ==================================================
+# IMAGE QUALITY
+# ==================================================
+
+def image_dimensions_ok(width, height):
     try:
-        with open(
-            PUBLISHED_FILE,
-            "w",
-            encoding="utf-8"
-        ) as file:
+        width = int(width)
+        height = int(height)
 
-            json.dump(
-                items[-10000:],
-                file,
-                ensure_ascii=False,
-                indent=2
+    except (TypeError, ValueError):
+        return False
+
+    if width < MIN_IMAGE_WIDTH:
+        return False
+
+    if height < MIN_IMAGE_HEIGHT:
+        return False
+
+    if width * height < MIN_IMAGE_AREA:
+        return False
+
+    ratio = width / height
+
+    return 0.35 <= ratio <= 3.2
+
+
+def image_quality_score(item):
+    try:
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+
+    except (TypeError, ValueError):
+        return 0
+
+    score = min((width * height) / 1_000_000, 20)
+
+    if len(clean(item.get("title"))) > 12:
+        score += 3
+
+    if len(clean(item.get("description"))) > 35:
+        score += 2
+
+    if clean(item.get("creator")):
+        score += 2
+
+    return score
+
+
+# ==================================================
+# LICENSE CHECK
+# ==================================================
+
+def check_permission_metadata(item):
+    if not isinstance(item, dict):
+        return False
+
+    if not clean(item.get("creator")):
+        return False
+
+    if not clean(item.get("source_url")):
+        return False
+
+    if not clean(item.get("license")):
+        return False
+
+    result = check_image_license(item)
+
+    if not result.get("allowed"):
+        fallback = dict(item)
+        fallback["license"] = item.get("license_url", "")
+
+        result = check_image_license(fallback)
+
+    if not result.get("allowed"):
+        return False
+
+    item["license_check"] = result
+
+    return True
+
+
+# ==================================================
+# WIKIMEDIA COMMONS REQUEST
+# ==================================================
+
+def commons_request(params):
+    global RATE_LIMITED
+
+    if RATE_LIMITED:
+        return {}
+
+    try:
+        response = session.get(
+            COMMONS_URL,
+            params=params,
+            timeout=REQUEST_TIMEOUT
+        )
+
+        if response.status_code == 429:
+            RATE_LIMITED = True
+
+            retry_after = response.headers.get("Retry-After")
+
+            log.warning(
+                "Wikimedia rate limit reached. "
+                "Retry-After: %s. Stopping searches for this run.",
+                retry_after or "not provided"
             )
 
-    except Exception as error:
-        logger.error("Could not save published.json: %s", error)
-
-
-# =========================================================
-# TRANSLATION
-# =========================================================
-
-def translate_text(text):
-    if not text:
-        return ""
-
-    text = str(text).strip()
-
-    if not text:
-        return ""
-
-    try:
-        response = SESSION.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={
-                "client": "gtx",
-                "sl": "auto",
-                "tl": "fa",
-                "dt": "t",
-                "q": text[:4000],
-            },
-            timeout=15
-        )
+            return {}
 
         response.raise_for_status()
 
-        result = response.json()
+        data = response.json()
 
-        translated = "".join(
-            part[0]
-            for part in result[0]
-            if part and part[0]
-        )
-
-        if translated:
-            return translated.strip()
-
-    except Exception as error:
-        logger.warning("Google translation failed: %s", error)
-
-    try:
-        response = SESSION.get(
-            "https://api.mymemory.translated.net/get",
-            params={
-                "q": text[:450],
-                "langpair": "en|fa",
-            },
-            timeout=15
-        )
-
-        response.raise_for_status()
-
-        result = response.json()
-
-        translated = result.get(
-            "responseData", {}
-        ).get("translatedText", "")
-
-        if translated:
-            return html.unescape(translated).strip()
-
-    except Exception as error:
-        logger.warning("MyMemory translation failed: %s", error)
-
-    return text
-
-
-# =========================================================
-# NORMALIZE ARTICLE
-# =========================================================
-
-def create_item(
-    title,
-    description,
-    url,
-    source,
-    item_type,
-    category=None,
-    date=None,
-    image=None,
-    authors=None,
-    journal=None,
-    university=False
-):
-    title = clean_text(title)
-    description = clean_text(description)
-
-    if not title or not url:
-        return None
-
-    if not category:
-        category = classify_category(
-            title,
-            description
-        )
-
-    if not category:
-        return None
-
-    return {
-        "id": make_id(url, title),
-        "title": title,
-        "description": description[:MAX_DESCRIPTION_LENGTH],
-        "url": url,
-        "source": source,
-        "type": item_type,
-        "category": category,
-        "date": parse_date(date),
-        "image": image,
-        "authors": authors or "",
-        "journal": journal or "",
-        "university": bool(university),
-    }
-
-
-# =========================================================
-# NEWS RSS COLLECTOR
-# =========================================================
-
-def fetch_news():
-    logger.info("Collecting university and technology news...")
-
-    all_items = []
-
-    for feed_info in NEWS_FEEDS:
-
-        name = feed_info["name"]
-        url = feed_info["url"]
-
-        logger.info("Reading news source: %s", name)
-
-        try:
-            response = SESSION.get(
-                url,
-                timeout=REQUEST_TIMEOUT
+        if "error" in data:
+            log.warning(
+                "Wikimedia API returned an error: %s",
+                data["error"]
             )
+            return {}
 
-            response.raise_for_status()
+        return data
 
-            feed = feedparser.parse(response.content)
+    except requests.RequestException as exc:
+        log.warning("Wikimedia request failed: %s", exc)
+        return {}
 
-            if not feed.entries:
-                logger.warning(
-                    "No RSS entries found: %s",
-                    name
-                )
+    except ValueError as exc:
+        log.warning("Invalid Wikimedia response: %s", exc)
+        return {}
 
-                continue
 
-            for entry in feed.entries[:MAX_FEED_ENTRIES]:
+# ==================================================
+# COMMONS SEARCH
+# ==================================================
 
-                title = entry.get("title", "")
-
-                description = (
-                    entry.get("summary", "")
-                    or entry.get("description", "")
-                )
-
-                article_url = entry.get("link", "")
-
-                date = (
-                    entry.get("published", "")
-                    or entry.get("updated", "")
-                )
-
-                image = None
-
-                if entry.get("media_content"):
-
-                    image = entry["media_content"][0].get(
-                        "url"
-                    )
-
-                if not image and entry.get("media_thumbnail"):
-
-                    image = entry["media_thumbnail"][0].get(
-                        "url"
-                    )
-
-                if not image:
-
-                    soup = BeautifulSoup(
-                        description,
-                        "html.parser"
-                    )
-
-                    image_tag = soup.find("img")
-
-                    if image_tag:
-                        image = image_tag.get("src")
-
-                        if image:
-                            image = urljoin(
-                                article_url,
-                                image
-                            )
-
-                item = create_item(
-                    title=title,
-                    description=description,
-                    url=article_url,
-                    source=name,
-                    item_type="news",
-                    date=date,
-                    image=image,
-                    university=feed_info.get("university", False)
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "RSS source failed [%s]: %s",
-                name,
-                error
-            )
-
-        time.sleep(0.3)
-
-    university_count = sum(1 for item in all_items if item.get("university"))
-    logger.info(
-        "Collected %s news items (%s from universities)",
-        len(all_items),
-        university_count
-    )
-
-    return all_items
-
-
-# =========================================================
-# ARXIV
-# =========================================================
-
-def fetch_arxiv():
-    logger.info("Collecting papers from arXiv...")
-
-    all_items = []
-
-    url = "https://export.arxiv.org/api/query"
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            params = {
-                "search_query": (
-                    "all:" + query
-                ),
-                "start": 0,
-                "max_results": 8,
-                "sortBy": "submittedDate",
-                "sortOrder": "descending",
-            }
-
-            response = SESSION.get(
-                url,
-                params=params,
-                timeout=REQUEST_TIMEOUT
-            )
-
-            response.raise_for_status()
-
-            root = ET.fromstring(response.text)
-
-            namespace = {
-                "atom": "http://www.w3.org/2005/Atom"
-            }
-
-            entries = root.findall(
-                "atom:entry",
-                namespace
-            )
-
-            for entry in entries:
-
-                title = entry.findtext(
-                    "atom:title",
-                    default="",
-                    namespaces=namespace
-                )
-
-                summary = entry.findtext(
-                    "atom:summary",
-                    default="",
-                    namespaces=namespace
-                )
-
-                link = entry.find(
-                    "atom:id",
-                    namespace
-                )
-
-                article_url = (
-                    link.text.strip()
-                    if link is not None
-                    else ""
-                )
-
-                published = entry.findtext(
-                    "atom:published",
-                    default="",
-                    namespaces=namespace
-                )
-
-                authors = []
-
-                for author in entry.findall(
-                    "atom:author",
-                    namespace
-                ):
-
-                    author_name = author.findtext(
-                        "atom:name",
-                        default="",
-                        namespaces=namespace
-                    )
-
-                    if author_name:
-                        authors.append(author_name)
-
-                item = create_item(
-                    title=title,
-                    description=summary,
-                    url=article_url,
-                    source="arXiv",
-                    item_type="paper",
-                    category=category,
-                    date=published,
-                    authors=", ".join(authors)
-                )
-
-                if item:
-                    all_items.append(item)
-
-            time.sleep(1)
-
-        except Exception as error:
-            logger.warning(
-                "arXiv failed for %s: %s",
-                category,
-                error
-            )
-
-    return all_items
-
-
-# =========================================================
-# OPENALEX
-# =========================================================
-
-def fetch_openalex():
-    logger.info("Collecting papers from OpenAlex...")
-
-    all_items = []
-
-    url = "https://api.openalex.org/works"
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            params = {
-                "search": query,
-                "sort": "publication_date:desc",
-                "per-page": 8,
-            }
-
-            if OPENALEX_API_KEY:
-                params["api_key"] = OPENALEX_API_KEY
-
-            if CONTACT_EMAIL:
-                params["mailto"] = CONTACT_EMAIL
-
-            data = get_json(url, params=params)
-
-            if not data:
-                continue
-
-            for work in data.get("results", []):
-
-                title = work.get("title", "")
-
-                abstract = ""
-
-                inverted = work.get(
-                    "abstract_inverted_index"
-                )
-
-                if inverted:
-
-                    words = {}
-
-                    for word, positions in inverted.items():
-
-                        for position in positions:
-                            words[position] = word
-
-                    abstract = " ".join(
-                        words[index]
-                        for index in sorted(words)
-                    )
-
-                article_url = (
-                    work.get("doi")
-                    or work.get("id")
-                    or ""
-                )
-
-                if article_url.startswith("https://doi.org/"):
-                    pass
-
-                elif article_url:
-                    article_url = (
-                        "https://doi.org/" + article_url
-                    )
-
-                authors = []
-
-                for authorship in work.get(
-                    "authorships", []
-                )[:5]:
-
-                    author = authorship.get(
-                        "author", {}
-                    ).get("display_name")
-
-                    if author:
-                        authors.append(author)
-
-                item = create_item(
-                    title=title,
-                    description=abstract,
-                    url=article_url,
-                    source="OpenAlex",
-                    item_type="paper",
-                    category=category,
-                    date=work.get("publication_date"),
-                    authors=", ".join(authors),
-                    journal=(
-                        work.get("primary_location", {})
-                        .get("source", {})
-                        .get("display_name", "")
-                    )
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "OpenAlex failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(0.5)
-
-    return all_items
-
-
-# =========================================================
-# CROSSREF
-# =========================================================
-
-def fetch_crossref():
-    logger.info("Collecting papers from Crossref...")
-
-    all_items = []
-
-    url = "https://api.crossref.org/works"
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            params = {
-                "query": query,
-                "filter": "type:journal-article",
-                "sort": "published",
-                "order": "desc",
-                "rows": 8,
-            }
-
-            if CONTACT_EMAIL:
-                params["mailto"] = CONTACT_EMAIL
-
-            data = get_json(url, params=params)
-
-            if not data:
-                continue
-
-            records = (
-                data.get("message", {})
-                .get("items", [])
-            )
-
-            for record in records:
-
-                title_list = record.get("title", [])
-
-                title = (
-                    title_list[0]
-                    if title_list
-                    else ""
-                )
-
-                abstract = record.get(
-                    "abstract", ""
-                )
-
-                doi = record.get("DOI", "")
-
-                article_url = (
-                    "https://doi.org/" + doi
-                    if doi
-                    else record.get("URL", "")
-                )
-
-                date_parts = (
-                    record.get("published", {})
-                    .get("date-parts", [[]])[0]
-                )
-
-                date = ""
-
-                if date_parts:
-                    date = "-".join(
-                        str(part)
-                        for part in date_parts
-                    )
-
-                authors = []
-
-                for author in record.get(
-                    "author", []
-                )[:5]:
-
-                    name = " ".join(
-                        part
-                        for part in [
-                            author.get("given", ""),
-                            author.get("family", "")
-                        ]
-                        if part
-                    )
-
-                    if name:
-                        authors.append(name)
-
-                journal_list = record.get(
-                    "container-title", []
-                )
-
-                journal = (
-                    journal_list[0]
-                    if journal_list
-                    else ""
-                )
-
-                item = create_item(
-                    title=title,
-                    description=abstract,
-                    url=article_url,
-                    source="Crossref",
-                    item_type="paper",
-                    category=category,
-                    date=date,
-                    authors=", ".join(authors),
-                    journal=journal
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "Crossref failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(0.5)
-
-    return all_items
-
-
-# =========================================================
-# PUBMED
-# Uses standard XML parser; BeautifulSoup XML parser is not
-# required.
-# =========================================================
-
-def fetch_pubmed():
-    logger.info("Collecting papers from PubMed...")
-
-    all_items = []
-
-    search_url = (
-        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-    )
-
-    summary_url = (
-        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
-    )
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            search_params = {
-                "db": "pubmed",
-                "term": query,
-                "retmax": 6,
-                "sort": "date",
-                "retmode": "json",
-            }
-
-            search_data = get_json(
-                search_url,
-                params=search_params
-            )
-
-            if not search_data:
-                continue
-
-            ids = (
-                search_data.get("esearchresult", {})
-                .get("idlist", [])
-            )
-
-            if not ids:
-                continue
-
-            summary_params = {
-                "db": "pubmed",
-                "id": ",".join(ids),
-                "retmode": "json",
-            }
-
-            summary_data = get_json(
-                summary_url,
-                params=summary_params
-            )
-
-            if not summary_data:
-                continue
-
-            records = summary_data.get(
-                "result", {}
-            )
-
-            for article_id in ids:
-
-                record = records.get(article_id, {})
-
-                title = record.get("title", "")
-
-                article_url = (
-                    "https://pubmed.ncbi.nlm.nih.gov/"
-                    + article_id
-                    + "/"
-                )
-
-                authors = []
-
-                for author in record.get(
-                    "authors", []
-                )[:5]:
-
-                    name = author.get("name")
-
-                    if name:
-                        authors.append(name)
-
-                journal = record.get(
-                    "fulljournalname", ""
-                )
-
-                date = record.get(
-                    "pubdate", ""
-                )
-
-                item = create_item(
-                    title=title,
-                    description="",
-                    url=article_url,
-                    source="PubMed",
-                    item_type="paper",
-                    category=category,
-                    date=date,
-                    authors=", ".join(authors),
-                    journal=journal
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "PubMed failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(0.5)
-
-    return all_items
-
-
-# =========================================================
-# EUROPE PMC
-# =========================================================
-
-def fetch_europe_pmc():
-    logger.info("Collecting papers from Europe PMC...")
-
-    all_items = []
-
-    url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            params = {
-                "query": query,
-                "format": "json",
-                "pageSize": 6,
-                "sort": "FIRST_PDATE_D desc",
-            }
-
-            data = get_json(url, params=params)
-
-            if not data:
-                continue
-
-            for record in data.get("resultList", {}).get(
-                "result", []
-            ):
-
-                title = record.get("title", "")
-
-                pmid = record.get("pmid")
-
-                doi = record.get("doi")
-
-                if pmid:
-                    article_url = (
-                        "https://pubmed.ncbi.nlm.nih.gov/"
-                        + pmid
-                        + "/"
-                    )
-
-                elif doi:
-                    article_url = "https://doi.org/" + doi
-
-                else:
-                    article_url = record.get("id", "")
-
-                item = create_item(
-                    title=title,
-                    description=record.get("abstractText", ""),
-                    url=article_url,
-                    source="Europe PMC",
-                    item_type="paper",
-                    category=category,
-                    date=record.get("firstPublicationDate"),
-                    journal=record.get("journalTitle", "")
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "Europe PMC failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(0.5)
-
-    return all_items
-
-
-# =========================================================
-# SEMANTIC SCHOLAR (OPTIONAL API KEY)
-# =========================================================
-
-def fetch_semantic_scholar():
-    if not SEMANTIC_SCHOLAR_API_KEY:
-        logger.info(
-            "Semantic Scholar skipped: API key not configured"
-        )
+def commons_search(query, history):
+    if RATE_LIMITED:
         return []
 
-    logger.info("Collecting papers from Semantic Scholar...")
-
-    all_items = []
-
-    url = "https://api.semanticscholar.org/graph/v1/paper/search"
-
-    headers = {
-        "x-api-key": SEMANTIC_SCHOLAR_API_KEY
+    params = {
+        "action": "query",
+        "format": "json",
+        "generator": "search",
+        "gsrsearch": "filetype:bitmap " + query,
+        "gsrnamespace": 6,
+        "gsrlimit": 50,
+        "prop": "imageinfo",
+        "iiprop": "url|extmetadata",
+        "iiurlwidth": 1600,
     }
 
-    for category, query in RESEARCH_QUERIES.items():
+    data = commons_request(params)
 
-        try:
-            params = {
-                "query": query,
-                "limit": 6,
-                "fields": (
-                    "title,abstract,url,year,"
-                    "publicationDate,authors,venue"
-                ),
-            }
-
-            data = get_json(
-                url,
-                params=params,
-                headers=headers
-            )
-
-            if not data:
-                continue
-
-            for record in data.get("data", []):
-
-                authors = [
-                    author.get("name", "")
-                    for author in record.get("authors", [])[:5]
-                ]
-
-                item = create_item(
-                    title=record.get("title", ""),
-                    description=record.get("abstract", ""),
-                    url=record.get("url", ""),
-                    source="Semantic Scholar",
-                    item_type="paper",
-                    category=category,
-                    date=record.get("publicationDate"),
-                    authors=", ".join(authors),
-                    journal=record.get("venue", "")
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "Semantic Scholar failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(1)
-
-    return all_items
-
-
-# =========================================================
-# CORE (OPTIONAL API KEY)
-# =========================================================
-
-def fetch_core():
-    if not CORE_API_KEY:
-        logger.info("CORE skipped: API key not configured")
-        return []
-
-    logger.info("Collecting papers from CORE...")
-
-    all_items = []
-
-    url = "https://api.core.ac.uk/v3/search/works"
-
-    headers = {
-        "Authorization": "Bearer " + CORE_API_KEY
-    }
-
-    for category, query in RESEARCH_QUERIES.items():
-
-        try:
-            data = get_json(
-                url,
-                params={
-                    "q": query,
-                    "limit": 6,
-                },
-                headers=headers
-            )
-
-            if not data:
-                continue
-
-            for record in data.get("results", []):
-
-                title = record.get("title", "")
-
-                article_url = (
-                    record.get("downloadUrl")
-                    or record.get("sourceFulltextUrls", [""])[0]
-                    or ""
-                )
-
-                if not article_url:
-                    article_url = record.get("id", "")
-
-                item = create_item(
-                    title=title,
-                    description=record.get("abstract", ""),
-                    url=article_url,
-                    source="CORE",
-                    item_type="paper",
-                    category=category,
-                    date=record.get("publishedDate"),
-                )
-
-                if item:
-                    all_items.append(item)
-
-        except Exception as error:
-            logger.warning(
-                "CORE failed for %s: %s",
-                category,
-                error
-            )
-
-        time.sleep(0.5)
-
-    return all_items
-
-
-# =========================================================
-# OPTIONAL SOURCES STATUS
-# =========================================================
-
-def log_optional_sources():
-    optional = {
-        "Semantic Scholar": SEMANTIC_SCHOLAR_API_KEY,
-        "CORE": CORE_API_KEY,
-        "IEEE Xplore": IEEE_API_KEY,
-        "Springer Nature": SPRINGER_API_KEY,
-        "Elsevier": ELSEVIER_API_KEY,
-    }
-
-    for name, key in optional.items():
-
-        if key:
-            logger.info("%s API key configured", name)
-
-        else:
-            logger.info("%s API skipped: no API key", name)
-
-
-# =========================================================
-# COLLECT ALL ITEMS
-# =========================================================
-
-def collect_all_items():
-
-    all_items = []
-
-    collectors = [
-        ("News RSS", fetch_news),
-        ("arXiv", fetch_arxiv),
-        ("OpenAlex", fetch_openalex),
-        ("Crossref", fetch_crossref),
-        ("PubMed", fetch_pubmed),
-        ("Europe PMC", fetch_europe_pmc),
-        ("Semantic Scholar", fetch_semantic_scholar),
-        ("CORE", fetch_core),
-    ]
-
-    for name, collector in collectors:
-
-        try:
-            logger.info("Starting collector: %s", name)
-
-            result = collector()
-
-            if result:
-                all_items.extend(result)
-
-            logger.info(
-                "%s returned %s items",
-                name,
-                len(result or [])
-            )
-
-        except Exception:
-            logger.exception(
-                "Collector crashed: %s",
-                name
-            )
-
-    # Remove duplicates within this run.
-    unique = {}
-
-    for item in all_items:
-
-        if not item:
-            continue
-
-        unique[item["id"]] = item
-
-    all_items = list(unique.values())
-
-    logger.info(
-        "Total unique collected items: %s",
-        len(all_items)
+    pages = (
+        data.get("query", {}).get("pages", {})
+        if data else {}
     )
 
-    return all_items
+    found = []
 
+    rejected = defaultdict(int)
 
-# =========================================================
-# FILTER ALREADY PUBLISHED ITEMS
-# =========================================================
+    for page in pages.values():
+        info_list = page.get("imageinfo") or []
 
-def filter_new_items(items, published):
-
-    published_set = set(published)
-
-    new_items = []
-
-    for item in items:
-
-        # Older bot versions sometimes stored raw URLs instead of hashes.
-        if item.get("id") in published_set or item.get("url") in published_set:
+        if not info_list:
+            rejected["missing_image_info"] += 1
             continue
 
-        new_items.append(item)
+        info = info_list[0]
+        metadata = info.get("extmetadata", {})
 
-    return new_items
+        width = info.get("width")
+        height = info.get("height")
+
+        if not image_dimensions_ok(width, height):
+            rejected["low_image_quality"] += 1
+            continue
+
+        page_id = str(page.get("pageid") or "").strip()
+
+        if not page_id:
+            rejected["missing_id"] += 1
+            continue
+
+        image_id = "commons:" + page_id
+
+        if image_id in history:
+            rejected["already_published"] += 1
+            continue
+
+        license_name = clean(
+            (metadata.get("LicenseShortName") or {}).get("value")
+        )
+
+        license_url = clean(
+            (metadata.get("LicenseUrl") or {}).get("value")
+        )
+
+        creator = clean(
+            (metadata.get("Artist") or {}).get("value")
+        )
+
+        description = clean(
+            (metadata.get("ImageDescription") or {}).get("value")
+        )
+
+        image_url = clean(
+            info.get("thumburl") or info.get("url")
+        )
+
+        title = clean_title(
+            page.get("title", "").replace("File:", "")
+        )
+
+        if not image_url or not title:
+            rejected["missing_image_or_title"] += 1
+            continue
+
+        source_title = page.get("title", "").replace(" ", "_")
+
+        source_url = (
+            "https://commons.wikimedia.org/wiki/"
+            + quote(source_title, safe=":_")
+        )
+
+        item = {
+            "id": image_id,
+            "title": title,
+            "description": description,
+            "creator": creator,
+            "license": license_name,
+            "license_url": license_url,
+            "source_url": source_url,
+            "image_url": image_url,
+            "source": "Wikimedia Commons",
+            "query": query,
+            "width": width,
+            "height": height,
+        }
+
+        if not check_permission_metadata(item):
+            rejected["license_or_attribution"] += 1
+            continue
+
+        found.append(item)
+
+        if len(found) >= MAX_CANDIDATES_PER_QUERY:
+            break
+
+    log.info(
+        "Commons '%s': %d candidates | rejected: %s",
+        query,
+        len(found),
+        dict(rejected)
+    )
+
+    return found
 
 
-# =========================================================
-# SORT ITEMS
-# =========================================================
+# ==================================================
+# COLLECT
+# ==================================================
 
-def sort_items(items):
+def collect_candidates(history):
+    candidates = {}
 
-    def date_key(item):
-        try:
-            return datetime.fromisoformat(
-                item["date"].replace("Z", "+00:00")
-            )
-        except Exception:
-            return datetime.min.replace(
-                tzinfo=timezone.utc
-            )
+    terms = SEARCH_TERMS[:]
+    random.shuffle(terms)
 
-    return sorted(
-        items,
-        key=date_key,
+    terms = terms[:MAX_SEARCH_TERMS_PER_RUN]
+
+    for index, query in enumerate(terms):
+        if RATE_LIMITED:
+            break
+
+        current_history = history | set(candidates.keys())
+
+        items = commons_search(query, current_history)
+
+        for item in items:
+            candidates.setdefault(item["id"], item)
+
+        if index < len(terms) - 1 and not RATE_LIMITED:
+            time.sleep(SEARCH_DELAY_SECONDS)
+
+    pool = list(candidates.values())
+
+    pool.sort(
+        key=image_quality_score,
         reverse=True
     )
 
-
-# =========================================================
-# SELECT POSTS
-# =========================================================
-
-def select_posts(items):
-    """Prioritize official university news, then other news and papers."""
-    now = datetime.now(timezone.utc)
-    fresh_items = []
-
-    for item in items:
-        try:
-            item_date = datetime.fromisoformat(
-                item.get("date", "").replace("Z", "+00:00")
-            )
-            if item_date.tzinfo is None:
-                item_date = item_date.replace(tzinfo=timezone.utc)
-            if (now - item_date).total_seconds() / 86400 > MAX_NEWS_AGE_DAYS:
-                continue
-        except Exception:
-            pass
-        fresh_items.append(item)
-
-    university_news = sort_items([
-        x for x in fresh_items
-        if x.get("type") == "news" and x.get("university")
-    ])
-    general_news = sort_items([
-        x for x in fresh_items
-        if x.get("type") == "news" and not x.get("university")
-    ])
-    papers = sort_items([
-        x for x in fresh_items if x.get("type") == "paper"
-    ])
-
-    selected = []
-    selected_ids = set()
-
-    def add_items(collection, limit, category_limit=None, max_per_source=None):
-        counts = {}
-        source_counts = {}
-        added = 0
-        for item in collection:
-            if len(selected) >= MAX_POSTS_PER_RUN or added >= limit:
-                break
-            item_id = item.get("id")
-            if item_id in selected_ids:
-                continue
-            category = item.get("category", "")
-            if category_limit is not None and counts.get(category, 0) >= category_limit:
-                continue
-            source = item.get("source", "")
-            if max_per_source is not None and source_counts.get(source, 0) >= max_per_source:
-                continue
-            selected.append(item)
-            selected_ids.add(item_id)
-            counts[category] = counts.get(category, 0) + 1
-            source_counts[source] = source_counts.get(source, 0) + 1
-            added += 1
-
-    # Limit each university feed to two posts per run for source diversity.
-    add_items(
-        university_news,
-        MAX_UNIVERSITY_NEWS_PER_RUN,
-        max_per_source=2
-    )
-    add_items(
-        general_news,
-        MAX_POSTS_PER_RUN - len(selected),
-        MAX_GENERAL_NEWS_PER_CATEGORY
-    )
-    add_items(
-        papers,
-        MAX_POSTS_PER_RUN - len(selected),
-        MAX_PAPERS_PER_CATEGORY
-    )
-    return sort_items(selected)[:MAX_POSTS_PER_RUN]
-
-
-# =========================================================
-# TELEGRAM MESSAGE FORMAT
-# =========================================================
-
-def build_message(item):
-
-    if item["type"] == "paper":
-        type_label = "📚 مقاله علمی"
-
-    else:
-        type_label = "📰 خبر"
-
-    title_fa = translate_text(
-        item["title"]
+    log.info(
+        "Collected %d unique eligible images.",
+        len(pool)
     )
 
-    description_fa = translate_text(
-        item["description"]
-    )
+    return pool
 
-    if len(description_fa) > MAX_DESCRIPTION_LENGTH:
-        description_fa = (
-            description_fa[:MAX_DESCRIPTION_LENGTH].rsplit(
-                " ",
-                1
-            )[0]
-            + "..."
+
+# ==================================================
+# CATEGORIES AND ALBUMS
+# ==================================================
+
+def get_category(item):
+    try:
+        result = categorize(
+            item.get("query", ""),
+            item.get("title", ""),
+            item.get("description", "")
         )
 
-    lines = [
-        "🔬 <b>جنوب | دانش و فناوری</b>",
+        return clean(result) or "طراحی گرافیک"
+
+    except Exception as exc:
+        log.warning("Categorization failed: %s", exc)
+        return "طراحی گرافیک"
+
+
+def build_albums(candidates):
+    """Build posts of up to five images; one image is also publishable."""
+    categories = defaultdict(list)
+
+    for item in candidates:
+        category = get_category(item)
+        item["category"] = category
+        categories[category].append(item)
+
+    albums = []
+
+    for category, items in categories.items():
+        items.sort(key=image_quality_score, reverse=True)
+        unique_items = []
+        seen_urls = set()
+        seen_ids = set()
+
+        for item in items:
+            image_url = clean(item.get("image_url"))
+            item_id = str(item.get("id") or "")
+            if not image_url or image_url in seen_urls or (item_id and item_id in seen_ids):
+                continue
+            seen_urls.add(image_url)
+            if item_id:
+                seen_ids.add(item_id)
+            unique_items.append(item)
+
+        for offset in range(0, len(unique_items), ALBUM_SIZE):
+            selected = unique_items[offset:offset + ALBUM_SIZE]
+            if not selected:
+                continue
+            albums.append({"category": category, "images": selected})
+
+    random.shuffle(albums)
+    log.info("Created %d posts (1 to %d images each).", len(albums), ALBUM_SIZE)
+    return albums
+
+
+# ==================================================
+# DOWNLOAD IMAGES
+# ==================================================
+
+def download_image(image_url):
+    """Download an image with conservative Wikimedia 429 handling."""
+
+    last_error = None
+
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        response = None
+
+        try:
+            response = session.get(
+                image_url,
+                timeout=REQUEST_TIMEOUT,
+                stream=True,
+                headers={
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Referer": "https://commons.wikimedia.org/",
+                },
+            )
+
+            if response.status_code == 429 or response.status_code >= 500:
+                retry_after = response.headers.get("Retry-After", "")
+                try:
+                    wait_seconds = min(90, max(5, int(retry_after)))
+                except (TypeError, ValueError):
+                    wait_seconds = min(60, 8 * (2 ** (attempt - 1)))
+
+                last_error = requests.HTTPError(
+                    f"HTTP {response.status_code} while downloading image"
+                )
+                if attempt < DOWNLOAD_RETRIES:
+                    log.warning(
+                        "Image host returned HTTP %s; retry %d/%d in %ds.",
+                        response.status_code,
+                        attempt,
+                        DOWNLOAD_RETRIES - 1,
+                        wait_seconds,
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+
+            response.raise_for_status()
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).split(";")[0].lower()
+
+            if not content_type.startswith("image/"):
+                raise ValueError(
+                    "URL did not return an image: " + content_type
+                )
+
+            content = bytearray()
+
+            for chunk in response.iter_content(64 * 1024):
+                if chunk:
+                    content.extend(chunk)
+
+                if len(content) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image exceeds size limit.")
+
+            if not content:
+                raise ValueError("Downloaded image is empty.")
+
+            extension = mimetypes.guess_extension(
+                content_type
+            ) or ".jpg"
+
+            if extension == ".jpe":
+                extension = ".jpg"
+
+            return BytesIO(content), extension
+
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt < DOWNLOAD_RETRIES and not (
+                isinstance(exc, ValueError)
+            ):
+                wait_seconds = min(60, 8 * (2 ** (attempt - 1)))
+                log.warning(
+                    "Image download failed (attempt %d/%d): %s; retrying in %ds.",
+                    attempt,
+                    DOWNLOAD_RETRIES,
+                    exc,
+                    wait_seconds,
+                )
+                time.sleep(wait_seconds)
+            else:
+                break
+
+        finally:
+            if response is not None:
+                response.close()
+
+    raise RuntimeError(
+        f"Could not download image after {DOWNLOAD_RETRIES} attempts: {last_error}"
+    )
+
+
+def download_album_images(album):
+    """Download as many images as possible; one successful image is enough."""
+    downloaded = []
+    successful_items = []
+    original_items = list(album.get("images", []))
+
+    for index, item in enumerate(original_items):
+        if index:
+            time.sleep(DOWNLOAD_DELAY_SECONDS)
+        try:
+            image_file, extension = download_image(item["image_url"])
+            downloaded.append((image_file, extension))
+            successful_items.append(item)
+        except Exception as exc:
+            log.warning(
+                "Skipping image after download failure | %s | %s",
+                item.get("title", "untitled"), exc
+            )
+
+    # Keep only metadata corresponding to images actually downloaded.
+    album["images"] = successful_items
+
+    if not downloaded:
+        raise RuntimeError("No images in this post could be downloaded.")
+
+    log.info(
+        "Downloaded %d/%d images for category '%s'.",
+        len(downloaded), len(original_items), album.get("category", "")
+    )
+    return downloaded
+
+
+# ==================================================
+# CAPTION
+# ==================================================
+
+def build_album_caption(album):
+    images = album["images"]
+
+    first_title = clean_title(
+        images[0].get("title")
+    )
+
+    translated_title = translate_safely(first_title)
+
+    title = (
+        translated_title
+        or first_title
+        or "مجموعه طراحی گرافیک"
+    )
+
+    category = clean(album["category"])
+
+    parts = [
+        f"🎨 <b>{html.escape(title)}</b>",
+        f"🏷 دسته‌بندی: {html.escape(category)}",
         "",
-        type_label,
-        *(
-            ["🏛 <b>اخبار دانشگاهی</b>"]
-            if item.get("university")
-            else []
-        ),
-        "📂 دسته: <b>{}</b>".format(
-            html.escape(item["category"])
-        ),
-        "",
-        "🔹 <b>{}</b>".format(
-            html.escape(title_fa)
-        ),
+        f"📂 مجموعه‌ای از {len(images)} اثر منتخب:",
     ]
 
-    if description_fa:
-        lines.extend([
-            "",
-            html.escape(description_fa)
-        ])
+    for index, item in enumerate(images, start=1):
+        creator = clean(item.get("creator"))
+        item_title = clean_title(item.get("title"))
+        source_url = clean(item.get("source_url"))
 
-    if item.get("authors"):
-        lines.extend([
-            "",
-            "✍️ نویسندگان: {}".format(
-                html.escape(item["authors"][:250])
-            )
-        ])
+        if len(item_title) > 40:
+            item_title = item_title[:37] + "..."
 
-    if item.get("journal"):
-        lines.append(
-            "📖 نشریه: {}".format(
-                html.escape(item["journal"][:150])
-            )
+        line = (
+            f"{index}. {html.escape(item_title)}"
+            f" — {html.escape(creator)}"
         )
 
-    lines.extend([
+        if source_url:
+            line += (
+                f' | <a href="{html.escape(source_url, quote=True)}">'
+                "منبع</a>"
+            )
+
+        parts.append(line)
+
+    parts.extend([
         "",
-        "🌐 منبع: {}".format(
-            html.escape(item["source"])
-        ),
-        "",
-        '🔗 <a href="{}">مشاهده مطلب اصلی</a>'.format(
-            html.escape(item["url"], quote=True)
-        ),
-        "",
-        "#جنوب #دانش_و_فناوری"
+        "#SouthGraphics #طراحی_گرافیک",
     ])
 
-    if item["category"] == "برق":
-        lines.append("#مهندسی_برق")
+    caption = "\n".join(parts)
 
-    elif item["category"] == "مهندسی کامپیوتر":
-        lines.append("#مهندسی_کامپیوتر")
+    if len(caption) > 1024:
+        parts = [
+            f"🎨 <b>{html.escape(title)}</b>",
+            f"🏷 {html.escape(category)}",
+            "",
+        ]
 
-    elif item["category"] == "هوش مصنوعی":
-        lines.append("#هوش_مصنوعی")
+        for index, item in enumerate(images, start=1):
+            creator = clean(item.get("creator"))
+            source_url = clean(item.get("source_url"))
 
-    elif item["category"] == "رباتیک":
-        lines.append("#رباتیک")
+            line = f"{index}. {html.escape(creator)}"
 
-    if item["type"] == "paper":
-        lines.append("#مقاله_علمی")
-    else:
-        lines.append("#اخبار")
+            if source_url:
+                line += (
+                    f' — <a href="{html.escape(source_url, quote=True)}">'
+                    "منبع</a>"
+                )
 
-    return "\n".join(lines)
+            parts.append(line)
+
+        caption = "\n".join(parts)
+
+    if len(caption) > 1024:
+        raise ValueError("Caption exceeds Telegram's limit.")
+
+    return caption
 
 
-# =========================================================
-# TELEGRAM API
-# =========================================================
+# ==================================================
+# TEST MODE
+# ==================================================
 
-def telegram_request(method, data=None, files=None):
-
-    if not BOT_TOKEN or not CHANNEL_ID:
-        logger.error(
-            "BOT_TOKEN or CHANNEL_ID is missing"
-        )
-        return None
-
-    url = (
-        "https://api.telegram.org/bot"
-        + BOT_TOKEN
-        + "/"
-        + method
-    )
+def test_album(album):
+    images = download_album_images(album)
 
     try:
-        response = requests.post(
-            url,
-            data=data,
-            files=files,
-            timeout=60
+        total_bytes = sum(
+            len(image_file.getvalue())
+            for image_file, _ in images
         )
 
-        result = response.json()
+        caption = build_album_caption(album)
 
-        if not result.get("ok"):
-            logger.error(
-                "Telegram API error: %s",
-                result
+        log.info(
+            "TEST OK | Category: %s | Images: %d | "
+            "Total bytes: %d | Caption chars: %d",
+            album["category"],
+            len(images),
+            total_bytes,
+            len(caption)
+        )
+
+        for index, item in enumerate(
+            album["images"],
+            start=1
+        ):
+            log.info(
+                "TEST IMAGE %d | %s | %s | %s",
+                index,
+                item.get("title"),
+                item.get("source"),
+                item.get("license")
             )
-            return None
+
+        return True
+
+    finally:
+        for image_file, _ in images:
+            image_file.close()
+
+
+# ==================================================
+# PUBLISH
+# ==================================================
+
+def publish_one_album(album):
+    images = download_album_images(album)
+
+    try:
+        caption = build_album_caption(album)
+
+        result = publish_album(
+            images=images,
+            caption=caption,
+            bot_token=BOT_TOKEN,
+            channel_id=CHANNEL_ID
+        )
+
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                "Publisher returned an invalid response."
+            )
+
+        if not result.get("success"):
+            raise RuntimeError(
+                "Telegram did not confirm publication."
+            )
+
+        if result.get("count") != len(images):
+            raise RuntimeError(
+                "Telegram did not confirm every downloaded image."
+            )
 
         return result
 
-    except Exception as error:
-        logger.error(
-            "Telegram request failed: %s",
-            error
-        )
-
-        return None
-
-
-def send_text(message):
-
-    return telegram_request(
-        "sendMessage",
-        data={
-            "chat_id": CHANNEL_ID,
-            "text": message,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": False,
-        }
-    )
+    finally:
+        for image_file, _ in images:
+            try:
+                if not image_file.closed:
+                    image_file.close()
+            except Exception:
+                pass
 
 
-def send_photo(image_url, caption):
-
-    if not image_url:
-        return None
-
-    if len(caption) > 1024:
-        return None
-
-    return telegram_request(
-        "sendPhoto",
-        data={
-            "chat_id": CHANNEL_ID,
-            "photo": image_url,
-            "caption": caption,
-            "parse_mode": "HTML",
-        }
-    )
-
-
-def publish_item(item):
-
-    message = build_message(item)
-
-    image_url = item.get("image")
-
-    result = None
-
-    if image_url:
-
-        result = send_photo(
-            image_url,
-            message
-        )
-
-    if not result:
-
-        result = send_text(message)
-
-    return result
-
-
-# =========================================================
+# ==================================================
 # MAIN
-# =========================================================
+# ==================================================
 
 def main():
+    log.info("South Graphics v%s started.", VERSION)
+    log.info("TEST_MODE = %s", TEST_MODE)
 
-    logger.info(
-        "%s v%s started.",
-        PROJECT_NAME,
-        VERSION
-    )
+    if not TEST_MODE:
+        if not BOT_TOKEN:
+            raise RuntimeError("BOT_TOKEN secret is missing.")
 
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN is missing.")
+        if not CHANNEL_ID:
+            raise RuntimeError("CHANNEL_ID is missing.")
+
+    history = load_history()
+
+    candidates = collect_candidates(history)
+
+    if RATE_LIMITED:
+        log.warning(
+            "Wikimedia rate limit detected. "
+            "This run stopped safely."
+        )
+
+    if not candidates:
+        log.warning("No eligible images were found.")
         return
 
-    if not CHANNEL_ID:
-        logger.error("CHANNEL_ID is missing.")
-        return
+    albums = build_albums(candidates)
 
-    log_optional_sources()
-
-    published = load_published()
-
-    logger.info(
-        "Previously published items: %s",
-        len(published)
-    )
-
-    all_items = collect_all_items()
-
-    new_items = filter_new_items(
-        all_items,
-        published
-    )
-
-    logger.info(
-        "New unpublished items: %s",
-        len(new_items)
-    )
-
-    selected = select_posts(new_items)
-
-    logger.info(
-        "Selected items for publishing: %s",
-        len(selected)
-    )
-
-    if not selected:
-        logger.info(
-            "No new relevant items to publish."
+    if not albums:
+        log.warning(
+            "No images were available to create a post."
         )
         return
 
-    published_ids = list(published)
+    tested = 0
+    published = 0
+    published_images = 0
+    failed = 0
 
-    success_count = 0
+    category_counts = {}
 
-    for item in selected:
-
-        logger.info(
-            "Publishing [%s] [%s]: %s",
-            item["type"],
-            item["category"],
-            item["title"]
-        )
-
-        result = publish_item(item)
-
-        if result:
-
-            published_ids.append(
-                item["id"]
-            )
-
-            success_count += 1
-
-            logger.info(
-                "Published successfully: %s",
-                item["title"]
-            )
-
+    for album in albums:
+        if TEST_MODE:
+            if tested >= MAX_POSTS_PER_RUN:
+                break
         else:
+            if published >= MAX_POSTS_PER_RUN:
+                break
 
-            logger.warning(
-                "Publishing failed: %s",
-                item["title"]
+        category = album["category"]
+
+        if (
+            category_counts.get(category, 0)
+            >= MAX_PER_CATEGORY_PER_RUN
+        ):
+            continue
+
+        image_ids = [
+            item["id"]
+            for item in album["images"]
+        ]
+
+        if any(image_id in history for image_id in image_ids):
+            continue
+
+        try:
+            if TEST_MODE:
+                test_album(album)
+                tested += 1
+
+            else:
+                result = publish_one_album(album)
+
+                # Record only images that were actually downloaded and sent.
+                published_image_ids = [
+                    item["id"] for item in album["images"]
+                    if item.get("id")
+                ]
+                history.update(published_image_ids)
+                save_history(history)
+
+                published += 1
+                published_images += result.get("count", 0)
+
+                log.info(
+                    "PUBLISHED ALBUM %d | Category: %s | "
+                    "Messages: %s",
+                    published,
+                    category,
+                    result.get("message_ids")
+                )
+
+            category_counts[category] = (
+                category_counts.get(category, 0) + 1
             )
 
-        save_published(published_ids)
+            time.sleep(POST_DELAY_SECONDS)
 
-        time.sleep(TELEGRAM_DELAY)
+        except Exception as exc:
+            failed += 1
 
-    logger.info(
-        "Publishing finished. Successful: %s / %s",
-        success_count,
-        len(selected)
-    )
+            log.exception(
+                "Album processing failed: %s",
+                exc
+            )
 
+    if TEST_MODE:
+        log.info(
+            "TEST COMPLETE | Valid albums: %d | "
+            "Candidates: %d | Failures: %d",
+            tested,
+            len(candidates),
+            failed
+        )
 
-# =========================================================
-# ENTRY POINT
-# =========================================================
+        log.info(
+            "TEST MODE: Nothing was published to Telegram."
+        )
+
+    else:
+        log.info(
+            "PUBLISH COMPLETE | Albums: %d | Images: %d | "
+            "Candidates: %d | Failures: %d",
+            published,
+            published_images,
+            len(candidates),
+            failed
+        )
+
 
 if __name__ == "__main__":
-
-    try:
-        main()
-
-    except Exception:
-        logger.exception(
-            "Fatal error in Jonob Science Bot"
-        )
+    main()

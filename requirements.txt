@@ -1,4 +1,2 @@
-requests
-feedparser
-beautifulsoup4
-Pillow
+requests>=2.31.0,<3.0.0
+Pillow>=10.0.0,<13.0.0
