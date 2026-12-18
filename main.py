@@ -1,552 +1,1777 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-South / Jonob Research News Bot
-ربات انتشار خودکار اخبار علمی/دانشگاهی و مقالات پژوهشی در کانال تلگرام.
-"""
-
-import hashlib
-import html
-import json
-import logging
 import os
 import re
-import sys
+import json
 import time
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import html
+import hashlib
+import logging
+from datetime import datetime, timezone
+from io import BytesIO
+from urllib.parse import urljoin
 
-import feedparser
 import requests
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-log = logging.getLogger("jonob-bot")
-
-
-# --------------------------------------------------------------------------
-# تنظیمات
-# --------------------------------------------------------------------------
-def env(name, default=""):
-    return (os.getenv(name) or default).strip()
+import feedparser
+from bs4 import BeautifulSoup
+from PIL import Image
 
 
-BOT_TOKEN = env("BOT_TOKEN")
-CHANNEL_ID = env("CHANNEL_ID")
-CONTACT_EMAIL = env("CONTACT_EMAIL")
-DRY_RUN = env("DRY_RUN", "0") in ("1", "true", "yes")
+# =====================================================
+# SOUTH / JONOB SCIENCE & UNIVERSITY NEWS BOT
+# VERSION 6.0
+# =====================================================
 
-OPENALEX_API_KEY = env("OPENALEX_API_KEY")
-SEMANTIC_SCHOLAR_API_KEY = env("SEMANTIC_SCHOLAR_API_KEY")
-IEEE_API_KEY = env("IEEE_API_KEY")
-SPRINGER_API_KEY = env("SPRINGER_API_KEY")
-CORE_API_KEY = env("CORE_API_KEY")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
 
-MAX_POSTS = int(env("MAX_POSTS", "8") or 8)
-MAX_AGE_HOURS = int(env("MAX_AGE_HOURS", "72") or 72)
-TIME_BUDGET = int(env("TIME_BUDGET", "330") or 330)  # ثانیه
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
+SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
+CORE_API_KEY = os.getenv("CORE_API_KEY")
+IEEE_API_KEY = os.getenv("IEEE_API_KEY")
+SPRINGER_API_KEY = os.getenv("SPRINGER_API_KEY")
+ELSEVIER_API_KEY = os.getenv("ELSEVIER_API_KEY")
+WOS_API_KEY = os.getenv("WOS_API_KEY")
 
-STATE_FILE = Path("published.json")
-UA = "JonobResearchNewsBot/1.0 (research news bot; contact: %s)" % (CONTACT_EMAIL or "noreply@example.com")
+CONTACT_EMAIL = os.getenv(
+    "CONTACT_EMAIL",
+    "jonob@example.com"
+)
+
+PUBLISHED_FILE = "published.json"
+
+MAX_POSTS_PER_RUN = 10
+MAX_NEWS_PER_CATEGORY = 2
+MAX_PAPERS_PER_CATEGORY = 2
+
+REQUEST_TIMEOUT = 25
+MAX_IMAGE_SIZE = 8 * 1024 * 1024
+
+HEADERS = {
+    "User-Agent": (
+        "JonobScienceBot/6.0 "
+        "(academic and university news aggregator)"
+    )
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": UA, "Accept": "*/*"})
+SESSION.headers.update(HEADERS)
 
 
-# --------------------------------------------------------------------------
-# موضوعات و کلیدواژه‌ها
-# --------------------------------------------------------------------------
-TOPICS = {
-    "مهندسی برق": [
-        "electrical engineering", "power system", "power electronics", "electric machine",
-        "electric vehicle", "voltage", "smart grid", "microgrid", "high voltage",
-        "control system", "signal processing", "antenna", "microwave", "telecommunication",
-        "renewable energy", "photovoltaic", "wind turbine", "battery", "energy storage",
-        "wireless power", "semiconductor", "circuit", "amplifier", "sensor network",
+# =====================================================
+# CATEGORIES
+# =====================================================
+
+CATEGORIES = {
+    "برق": [
+        "electrical engineering",
+        "electronics",
+        "power systems",
+        "renewable energy",
+        "semiconductor",
+        "circuit",
+        "telecommunications",
+        "signal processing",
+        "microelectronics",
+        "electrical power",
+        "smart grid",
+        "electric vehicle"
     ],
+
     "مهندسی کامپیوتر": [
-        "computer engineering", "computer science", "software engineering", "algorithm",
-        "computer network", "network security", "cybersecurity", "database", "operating system",
-        "computer architecture", "distributed system", "cloud computing", "edge computing",
-        "parallel computing", "quantum computing", "embedded system", "compiler",
-        "blockchain", "internet of things", "iot", "federated learning",
+        "computer engineering",
+        "computer science",
+        "software engineering",
+        "computer architecture",
+        "cybersecurity",
+        "computer networks",
+        "operating systems",
+        "distributed systems",
+        "database",
+        "cloud computing",
+        "quantum computing"
     ],
+
     "هوش مصنوعی": [
-        "artificial intelligence", "machine learning", "deep learning", "neural network",
-        "large language model", "language model", "llm", "transformer", "computer vision",
-        "natural language processing", "nlp", "reinforcement learning", "generative model",
-        "diffusion model", "graph neural", "foundation model", "explainable ai",
-        "speech recognition", "recommender system", "data mining",
+        "artificial intelligence",
+        "machine learning",
+        "deep learning",
+        "neural network",
+        "large language model",
+        "generative ai",
+        "computer vision",
+        "natural language processing",
+        "reinforcement learning",
+        "foundation model"
     ],
+
     "رباتیک": [
-        "robot", "robotic", "robotics", "autonomous vehicle", "manipulator", "humanoid",
-        "drone", "uav", "unmanned aerial", "slam", "actuator", "exoskeleton",
-        "soft robot", "swarm robot", "motion planning", "grasping", "teleoperation",
-        "legged robot", "quadruped", "ros ", "robot operating system",
-    ],
+        "robotics",
+        "robot",
+        "autonomous systems",
+        "drone",
+        "unmanned aerial vehicle",
+        "humanoid robot",
+        "robotic systems",
+        "motion planning",
+        "robot manipulation",
+        "autonomous vehicle"
+    ]
 }
 
 
-def detect_topics(text):
-    t = (text or "").lower()
-    hits = []
-    for topic, kws in TOPICS.items():
-        score = sum(1 for k in kws if k in t)
-        if score:
-            hits.append((score, topic))
-    hits.sort(key=lambda x: x[0], reverse=True)
-    return [h[1] for h in hits[:2]]
+# =====================================================
+# UNIVERSITY AND TECHNOLOGY NEWS SOURCES
+# =====================================================
+
+NEWS_FEEDS = [
+    # Technology and engineering
+    ("IEEE Spectrum", "https://spectrum.ieee.org/feeds/feed.rss"),
+    ("ScienceDaily Electronics", "https://www.sciencedaily.com/rss/matter_energy/electronics.xml"),
+    ("TechXplore Energy", "https://techxplore.com/rss-feed/energy-green-tech/"),
+    ("TechXplore Computer Science", "https://techxplore.com/rss-feed/computer-sciences/"),
+    ("TechXplore AI", "https://techxplore.com/rss-feed/artificial-intelligence/"),
+    ("TechXplore Robotics", "https://techxplore.com/rss-feed/robotics-news/"),
+
+    # MIT
+    ("MIT News", "https://news.mit.edu/rss/topic/mit"),
+    ("MIT Artificial Intelligence", "https://news.mit.edu/rss/topic/artificial-intelligence2"),
+    ("MIT Computer Science", "https://news.mit.edu/rss/topic/computers"),
+
+    # Stanford
+    ("Stanford News", "https://news.stanford.edu/feed/"),
+
+    # Harvard
+    ("Harvard Gazette", "https://news.harvard.edu/gazette/feed/"),
+
+    # Oxford
+    ("University of Oxford", "https://www.ox.ac.uk/news/rss.xml"),
+
+    # Cambridge
+    ("University of Cambridge", "https://www.cam.ac.uk/news/rss.xml"),
+
+    # Berkeley
+    ("UC Berkeley News", "https://news.berkeley.edu/feed/"),
+
+    # ETH Zurich
+    ("ETH Zurich News", "https://ethz.ch/en/news-and-events/eth-news/news.rss.xml"),
+
+    # NASA
+    ("NASA News", "https://www.nasa.gov/news-release/feed/"),
+
+    # Science
+    ("ScienceDaily AI", "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml"),
+    ("ScienceDaily Robotics", "https://www.sciencedaily.com/rss/computers_math/robotics.xml"),
+]
 
 
-# --------------------------------------------------------------------------
-# ابزارهای عمومی
-# --------------------------------------------------------------------------
-TAG_RE = re.compile(r"<[^>]+>")
+# =====================================================
+# ARXIV CATEGORIES
+# =====================================================
+
+ARXIV_QUERIES = {
+    "برق": [
+        "cat:eess.SY",
+        "cat:eess.SP",
+        "cat:eess.IV",
+        "cat:eess.PS",
+        "cat:eess.AS"
+    ],
+
+    "مهندسی کامپیوتر": [
+        "cat:cs.CE",
+        "cat:cs.DC",
+        "cat:cs.NI",
+        "cat:cs.OS",
+        "cat:cs.CR"
+    ],
+
+    "هوش مصنوعی": [
+        "cat:cs.AI",
+        "cat:cs.LG",
+        "cat:cs.CV",
+        "cat:cs.CL",
+        "cat:cs.NE"
+    ],
+
+    "رباتیک": [
+        "cat:cs.RO"
+    ]
+}
 
 
-def clean_text(s, limit=None):
-    if not s:
+# =====================================================
+# GENERAL HELPERS
+# =====================================================
+
+def clean_text(value):
+    if not value:
         return ""
-    s = str(s)
-    s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", s, flags=re.S | re.I)
-    s = TAG_RE.sub(" ", s)
-    s = html.unescape(s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if limit and len(s) > limit:
-        s = s[:limit].rsplit(" ", 1)[0] + "…"
-    return s
+
+    soup = BeautifulSoup(str(value), "html.parser")
+    text = soup.get_text(" ", strip=True)
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip()
 
 
-def trim(s, n):
-    s = (s or "").strip()
-    if len(s) <= n:
-        return s
-    return s[:n].rsplit(" ", 1)[0] + "…"
+def shorten(value, limit=230):
+    value = clean_text(value)
+
+    if len(value) <= limit:
+        return value
+
+    return value[:limit].rsplit(" ", 1)[0] + "..."
 
 
-def article_id(url, title):
-    u = re.sub(r"[?#].*$", "", (url or "")).strip().lower()
-    if not u:
-        u = (title or "").strip().lower()
-    return hashlib.sha1(u.encode("utf-8")).hexdigest()[:16]
+def make_id(url, title):
+    value = url or title
+
+    return hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()
 
 
-def parse_iso(s):
-    if not s:
-        return None
+def get_date(item):
     try:
-        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        if item.get("published_parsed"):
+            dt = datetime(*item.published_parsed[:6])
+            return dt.strftime("%Y-%m-%d")
+
+        if item.get("updated_parsed"):
+            dt = datetime(*item.updated_parsed[:6])
+            return dt.strftime("%Y-%m-%d")
+
     except Exception:
-        return None
+        pass
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-MONTHS = {m: i for i, m in enumerate(
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
+def is_relevant(title, description, category):
+    text = (
+        clean_text(title) + " " +
+        clean_text(description)
+    ).lower()
 
-
-def parse_loose_date(s):
-    if not s:
-        return None
-    s = str(s).strip()
-    for fmt in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %Y", "%b %Y", "%Y"):
-        try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
-        except Exception:
-            continue
-    m = re.search(r"(\d{4})", s)
-    if m:
-        return datetime(int(m.group(1)), 1, 1, tzinfo=timezone.utc)
-    return None
-
-
-def make_article(source, title, summary, url, published=None, topics=None):
-    title = clean_text(title)
-    summary = clean_text(summary)
-    url = (url or "").strip()
-    if not title or not url:
-        return None
-    if not url.lower().startswith(("http://", "https://")):
-        url = "https://doi.org/" + url.replace("https://doi.org/", "").strip()
-    if not published:
-        published = datetime.now(timezone.utc)
-    return {
-        "source": source,
-        "title": title,
-        "summary": summary,
-        "url": url,
-        "published": published,
-        "topics": topics if topics is not None else detect_topics(title + " " + summary),
-        "id": article_id(url, title),
-    }
-
-
-# --------------------------------------------------------------------------
-# وضعیت انتشار (ضد تکرار)
-# --------------------------------------------------------------------------
-def load_state():
-    if STATE_FILE.exists():
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                ids = data.get("ids") or []
-            elif isinstance(data, list):
-                ids = data
-            else:
-                ids = []
-            return [str(x) for x in ids]
-        except Exception as e:
-            log.warning("خواندن published.json ناموفق بود: %s", e)
-    return []
-
-
-def save_state(state):
-    if DRY_RUN:
-        return
-    state = state[-6000:]
-    STATE_FILE.write_text(
-        json.dumps({"ids": state}, ensure_ascii=False, indent=2), encoding="utf-8"
+    return any(
+        keyword.lower() in text
+        for keyword in CATEGORIES.get(category, [])
     )
 
 
-# --------------------------------------------------------------------------
-# منبع ۱: RSS
-# --------------------------------------------------------------------------
-RSS_FEEDS = [
-    # (نام, آدرس, موضوع پیش‌فرض)
-    ("NASA", "https://www.nasa.gov/feed/", []),
-    ("Nature", "https://www.nature.com/nature.rss", []),
-    ("IEEE Spectrum", "https://spectrum.ieee.org/feeds/feed.rss", ["مهندسی برق"]),
-    ("arXiv cs.AI", "https://export.arxiv.org/rss/cs.AI", ["هوش مصنوعی"]),
-    ("arXiv cs.LG", "https://export.arxiv.org/rss/cs.LG", ["هوش مصنوعی"]),
-    ("arXiv cs.CV", "https://export.arxiv.org/rss/cs.CV", ["هوش مصنوعی"]),
-    ("arXiv cs.CL", "https://export.arxiv.org/rss/cs.CL", ["هوش مصنوعی"]),
-    ("arXiv cs.RO", "https://export.arxiv.org/rss/cs.RO", ["رباتیک"]),
-    ("arXiv cs.AR", "https://export.arxiv.org/rss/cs.AR", ["مهندسی کامپیوتر"]),
-    ("arXiv cs.NI", "https://export.arxiv.org/rss/cs.NI", ["مهندسی کامپیوتر"]),
-    ("arXiv cs.SE", "https://export.arxiv.org/rss/cs.SE", ["مهندسی کامپیوتر"]),
-    ("arXiv cs.CR", "https://export.arxiv.org/rss/cs.CR", ["مهندسی کامپیوتر"]),
-    ("arXiv eess.SP", "https://export.arxiv.org/rss/eess.SP", ["مهندسی برق"]),
-    ("arXiv eess.SY", "https://export.arxiv.org/rss/eess.SY", ["مهندسی برق"]),
-    ("arXiv eess.AS", "https://export.arxiv.org/rss/eess.AS", ["مهندسی برق"]),
-]
+def detect_category(title, description):
+    text = (
+        clean_text(title) + " " +
+        clean_text(description)
+    ).lower()
+
+    scores = {}
+
+    for category, keywords in CATEGORIES.items():
+        scores[category] = sum(
+            1 for keyword in keywords
+            if keyword.lower() in text
+        )
+
+    best = max(scores, key=scores.get)
+
+    if scores[best] == 0:
+        return None
+
+    return best
 
 
-def _entry_date(entry):
-    for key in ("published_parsed", "updated_parsed", "created_parsed"):
-        tm = entry.get(key)
-        if tm:
-            try:
-                return datetime(*tm[:6], tzinfo=timezone.utc)
-            except Exception:
-                pass
-    return None
-
-
-def fetch_rss(name, url, default_topics, since):
-    out = []
+def safe_get(url, params=None, headers=None, timeout=None):
     try:
-        r = SESSION.get(url, timeout=25)
-        r.raise_for_status()
-        feed = feedparser.parse(r.content)
-    except Exception as e:
-        log.warning("RSS «%s» ناموفق: %s", name, e)
-        return out
+        response = SESSION.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=timeout or REQUEST_TIMEOUT
+        )
 
-    for entry in feed.entries[:25]:
-        published = _entry_date(entry)
-        if published and published < since:
-            continue
-        title = entry.get("title", "")
-        link = entry.get("link", "") or entry.get("id", "")
-        summary = entry.get("summary", "") or entry.get("description", "")
-        topics = list(default_topics)
-        for t in detect_topics(title + " " + summary):
-            if t not in topics:
-                topics.append(t)
-        art = make_article(name, title, summary, link, published, topics)
-        if art:
-            out.append(art)
-    return out
+        response.raise_for_status()
+        return response
+
+    except Exception as error:
+        logging.warning("GET failed %s: %s", url, error)
+        return None
 
 
-def fetch_all_rss(since):
-    out = []
-    for name, url, defaults in RSS_FEEDS:
-        out.extend(fetch_rss(name, url, defaults, since))
-    return out
+def load_published():
+    if not os.path.exists(PUBLISHED_FILE):
+        return set()
+
+    try:
+        with open(PUBLISHED_FILE, "r", encoding="utf-8") as file:
+            return set(json.load(file))
+
+    except Exception:
+        return set()
 
 
-# --------------------------------------------------------------------------
-# منبع ۲: OpenAlex
-# --------------------------------------------------------------------------
-OPENALEX_QUERIES = [
-    "artificial intelligence",
-    "robotics",
-    "electrical engineering",
-    "computer engineering",
-    "machine learning",
-]
+def save_published(published):
+    try:
+        with open(PUBLISHED_FILE, "w", encoding="utf-8") as file:
+            json.dump(
+                list(published)[-10000:],
+                file,
+                ensure_ascii=False,
+                indent=2
+            )
+
+    except Exception as error:
+        logging.error("Saving published file failed: %s", error)
 
 
-def reconstruct_abstract(inv):
-    if not inv:
+# =====================================================
+# TRANSLATION
+# =====================================================
+
+def translate_to_persian(text):
+    if not text:
         return ""
-    pos = []
-    for word, idxs in inv.items():
-        for i in idxs or []:
-            pos.append((i, word))
-    pos.sort()
-    return " ".join(w for _, w in pos)
+
+    text = clean_text(text)
+
+    if re.search(r"[\u0600-\u06FF]", text):
+        return text
+
+    text = text[:450]
+
+    # Google Translate
+    try:
+        response = SESSION.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={
+                "client": "gtx",
+                "sl": "auto",
+                "tl": "fa",
+                "dt": "t",
+                "q": text
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        translated = "".join(
+            part[0]
+            for part in data[0]
+            if part and part[0]
+        )
+
+        if translated.strip():
+            return translated.strip()
+
+    except Exception as error:
+        logging.warning("Google translation failed: %s", error)
+
+    # MyMemory fallback
+    try:
+        response = SESSION.get(
+            "https://api.mymemory.translated.net/get",
+            params={
+                "q": text,
+                "langpair": "en|fa"
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        translated = data.get(
+            "responseData", {}
+        ).get("translatedText", "")
+
+        translated = html.unescape(translated)
+
+        if translated and "MYMEMORY WARNING" not in translated:
+            return translated.strip()
+
+    except Exception as error:
+        logging.warning("MyMemory translation failed: %s", error)
+
+    return text
 
 
-def fetch_openalex(since):
-    out = []
-    date_from = since.strftime("%Y-%m-%d")
-    for q in OPENALEX_QUERIES:
-        params = {
-            "search": q,
-            "filter": f"from_publication_date:{date_from}",
-            "sort": "publication_date:desc",
-            "per-page": "6",
-        }
-        if CONTACT_EMAIL:
-            params["mailto"] = CONTACT_EMAIL
-        if OPENALEX_API_KEY:
-            params["api_key"] = OPENALEX_API_KEY
-        try:
-            r = SESSION.get("https://api.openalex.org/works", params=params, timeout=25)
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            log.warning("OpenAlex «%s» ناموفق: %s", q, e)
-            continue
+# =====================================================
+# MEDIA EXTRACTION
+# =====================================================
 
-        for w in data.get("results", []):
-            title = w.get("title") or w.get("display_name") or ""
-            loc = w.get("primary_location") or {}
-            url = loc.get("landing_page_url") or w.get("doi") or w.get("id") or ""
-            abstract = reconstruct_abstract(w.get("abstract_inverted_index"))
-            art = make_article("OpenAlex", title, abstract, url,
-                               parse_iso(w.get("publication_date")), None)
-            if art:
-                out.append(art)
-    return out
+def valid_media_url(url):
+    if not url:
+        return False
+
+    lowered = url.lower()
+
+    blocked = [
+        "logo", "favicon", "avatar", "icon",
+        "banner", "tracking", "pixel",
+        "placeholder", "advertisement"
+    ]
+
+    if any(word in lowered for word in blocked):
+        return False
+
+    return lowered.startswith(("http://", "https://"))
 
 
-# --------------------------------------------------------------------------
-# منبع ۳: Crossref
-# --------------------------------------------------------------------------
-CROSSREF_QUERIES = ["artificial intelligence", "robotics", "electrical engineering", "computer engineering"]
+def get_rss_image(entry):
+    try:
+        for key in ("media_content", "media_thumbnail"):
+            for item in entry.get(key, []):
+                candidate = item.get("url", "")
+
+                if valid_media_url(candidate):
+                    return candidate
+
+        for item in entry.get("links", []):
+            if item.get("type", "").startswith("image/"):
+                candidate = item.get("href", "")
+
+                if valid_media_url(candidate):
+                    return candidate
+
+        soup = BeautifulSoup(
+            entry.get("summary", ""),
+            "html.parser"
+        )
+
+        image = soup.find("img")
+
+        if image:
+            candidate = image.get("src", "")
+
+            if valid_media_url(candidate):
+                return candidate
+
+    except Exception:
+        pass
+
+    return ""
 
 
-def fetch_crossref(since):
-    out = []
-    for q in CROSSREF_QUERIES:
-        params = {
-            "query.bibliographic": q,
-            "filter": f"from-pub-date:{since.strftime('%Y-%m-%d')},type:journal-article",
-            "rows": "6",
-            "sort": "published",
-            "order": "desc",
-            "select": "DOI,title,abstract,URL,published,container-title",
-        }
-        if CONTACT_EMAIL:
-            params["mailto"] = CONTACT_EMAIL
-        try:
-            r = SESSION.get("https://api.crossref.org/works", params=params, timeout=25)
-            r.raise_for_status()
-            items = (r.json().get("message") or {}).get("items") or []
-        except Exception as e:
-            log.warning("Crossref «%s» ناموفق: %s", q, e)
-            continue
+def extract_page_image(url):
+    if not url:
+        return ""
 
-        for it in items:
-            title = (it.get("title") or [""])[0]
-            abstract = it.get("abstract") or ""
-            doi = it.get("DOI") or ""
-            url = f"https://doi.org/{doi}" if doi else (it.get("URL") or "")
-            pub = None
-            parts = ((it.get("published") or {}).get("date-parts") or [[None]])[0]
-            if parts and parts[0]:
-                try:
-                    pub = datetime(int(parts[0]),
-                                   int(parts[1]) if len(parts) > 1 and parts[1] else 1,
-                                   int(parts[2]) if len(parts) > 2 and parts[2] else 1,
-                                   tzinfo=timezone.utc)
-                except Exception:
-                    pub = None
-            art = make_article("Crossref", title, abstract, url, pub, None)
-            if art:
-                out.append(art)
-    return out
+    response = safe_get(url)
 
+    if not response:
+        return ""
 
-# --------------------------------------------------------------------------
-# منبع ۴: PubMed (E-utilities)
-# --------------------------------------------------------------------------
-PUBMED_TERMS = [
-    '"artificial intelligence"[Title/Abstract]',
-    '"robotics"[Title/Abstract]',
-    '"electrical engineering"[Title/Abstract]',
-    '"deep learning"[Title/Abstract]',
-]
+    try:
+        soup = BeautifulSoup(response.text, "html.parser")
 
+        for name in ("og:image", "twitter:image"):
+            tag = soup.find(
+                "meta",
+                attrs={"property": name}
+            )
 
-def _text(el):
-    return "".join(el.itertext()).strip() if el is not None else ""
+            if not tag:
+                tag = soup.find(
+                    "meta",
+                    attrs={"name": name}
+                )
+
+            if tag and tag.get("content"):
+                candidate = urljoin(url, tag["content"])
+
+                if valid_media_url(candidate):
+                    return candidate
+
+        article = soup.find("article")
+        image = article.find("img") if article else None
+
+        if not image:
+            image = soup.find("img")
+
+        if image:
+            candidate = (
+                image.get("src")
+                or image.get("data-src")
+                or ""
+            )
+
+            candidate = urljoin(url, candidate)
+
+            if valid_media_url(candidate):
+                return candidate
+
+    except Exception as error:
+        logging.warning("Image extraction failed: %s", error)
+
+    return ""
 
 
-def _pubmed_date(art_el):
-    for path in (".//ArticleDate", ".//JournalIssue/PubDate"):
-        el = art_el.find(path)
-        if el is None:
-            continue
-        y = _text(el.find("Year"))
-        if not y:
-            continue
-        m = _text(el.find("Month"))
-        d = _text(el.find("Day"))
-        try:
-            mi = int(m) if m.isdigit() else MONTHS.get(m[:3].title(), 1)
-            di = int(d) if d.isdigit() else 1
-            return datetime(int(y), mi, di, tzinfo=timezone.utc)
-        except Exception:
-            continue
-    return None
+def download_image(url):
+    if not valid_media_url(url):
+        return None
 
+    try:
+        response = SESSION.get(
+            url,
+            timeout=REQUEST_TIMEOUT,
+            stream=True
+        )
 
-def fetch_pubmed(since):
-    out = []
-    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
-    common = {"db": "pubmed", "retmode": "json", "tool": "jonob_bot"}
-    if CONTACT_EMAIL:
-        common["email"] = CONTACT_EMAIL
+        response.raise_for_status()
 
-    for term in PUBMED_TERMS:
-        try:
-            r = SESSION.get(base + "esearch.fcgi", timeout=25, params={
-                **common, "term": term, "retmax": "5", "sort": "date",
-                "datetype": "pdat",
-                "mindate": since.strftime("%Y/%m/%d"),
-                "maxdate": datetime.now(timezone.utc).strftime("%Y/%m/%d"),
-            })
-            r.raise_for_status()
-            ids = ((r.json().get("esearchresult") or {}).get("idlist")) or []
-            if not ids:
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        if not content_type.startswith("image/"):
+            return None
+
+        data = bytearray()
+
+        for chunk in response.iter_content(8192):
+            if not chunk:
                 continue
 
-            r2 = SESSION.get(base + "efetch.fcgi", timeout=30, params={
-                "db": "pubmed", "retmode": "xml", "id": ",".join(ids),
-            })
-            r2.raise_for_status()
-            root = ET.fromstring(r2.content)
-        except Exception as e:
-            log.warning("PubMed «%s» ناموفق: %s", term, e)
+            data.extend(chunk)
+
+            if len(data) > MAX_IMAGE_SIZE:
+                return None
+
+        image = Image.open(BytesIO(data))
+        image.verify()
+
+        image = Image.open(BytesIO(data)).convert("RGB")
+
+        width, height = image.size
+
+        if width < 300 or height < 180:
+            return None
+
+        output = BytesIO()
+
+        image.save(
+            output,
+            format="JPEG",
+            quality=85
+        )
+
+        output.seek(0)
+        return output
+
+    except Exception as error:
+        logging.warning("Image download failed: %s", error)
+
+    return None
+
+
+# =====================================================
+# NEWS FROM RSS SOURCES
+# =====================================================
+
+def fetch_news():
+    results = []
+
+    for source_name, feed_url in NEWS_FEEDS:
+        logging.info("Reading news source: %s", source_name)
+
+        response = safe_get(feed_url)
+
+        if not response:
             continue
 
-        for art_el in root.findall(".//PubmedArticle"):
-            pmid = _text(art_el.find(".//PMID"))
-            title = _text(art_el.find(".//ArticleTitle"))
-            abstract = " ".join(_text(a) for a in art_el.findall(".//Abstract/AbstractText"))
-            url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
-            art = make_article("PubMed", title, abstract, url, _pubmed_date(art_el), None)
-            if art:
-                out.append(art)
-    return out
-
-
-# --------------------------------------------------------------------------
-# منبع ۵ (اختیاری): Semantic Scholar
-# --------------------------------------------------------------------------
-def fetch_semantic_scholar(since):
-    if not SEMANTIC_SCHOLAR_API_KEY:
-        return []
-    out = []
-    headers = {"x-api-key": SEMANTIC_SCHOLAR_API_KEY}
-    for q in ["artificial intelligence", "robotics", "electrical engineering"]:
         try:
-            r = SESSION.get(
-                "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={"query": q, "limit": 5,
-                        "fields": "title,abstract,url,publicationDate,externalIds"},
-                headers=headers, timeout=25,
+            feed = feedparser.parse(response.content)
+
+            for entry in feed.entries[:20]:
+                title = clean_text(entry.get("title", ""))
+                description = clean_text(
+                    entry.get("summary", "")
+                )
+                link = entry.get("link", "")
+
+                if not title or not link:
+                    continue
+
+                category = detect_category(
+                    title,
+                    description
+                )
+
+                if not category:
+                    continue
+
+                results.append({
+                    "type": "news",
+                    "category": category,
+                    "title": title,
+                    "description": description,
+                    "url": link,
+                    "source": source_name,
+                    "date": get_date(entry),
+                    "image": get_rss_image(entry),
+                    "id": make_id(link, title)
+                })
+
+        except Exception as error:
+            logging.warning(
+                "RSS source error %s: %s",
+                source_name,
+                error
             )
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            log.warning("Semantic Scholar «%s» ناموفق: %s", q, e)
-            continue
-        for p in data.get("data", []):
-            url = p.get("url") or ""
-            if not url:
-                doi = (p.get("externalIds") or {}).get("DOI")
-                url = f"https://doi.org/{doi}" if doi else ""
-            art = make_article("Semantic Scholar", p.get("title"), p.get("abstract"),
-                               url, parse_iso(p.get("publicationDate")), None)
-            if art:
-                out.append(art)
-    return out
+
+    return results
 
 
-# --------------------------------------------------------------------------
-# منبع ۶ (اختیاری): IEEE Xplore
-# --------------------------------------------------------------------------
-def fetch_ieee(since):
-    if not IEEE_API_KEY:
-        return []
-    out = []
-    year = datetime.now(timezone.utc).year
-    for q in ["artificial intelligence", "robotics", "power systems"]:
+# =====================================================
+# ARXIV
+# =====================================================
+
+def fetch_arxiv():
+    results = []
+
+    for category, queries in ARXIV_QUERIES.items():
+        for query in queries:
+            response = safe_get(
+                "https://export.arxiv.org/api/query",
+                params={
+                    "search_query": query,
+                    "start": 0,
+                    "max_results": 8,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending"
+                }
+            )
+
+            if not response:
+                continue
+
+            feed = feedparser.parse(response.content)
+
+            for entry in feed.entries:
+                title = clean_text(entry.get("title", ""))
+                abstract = clean_text(entry.get("summary", ""))
+                link = entry.get("link", "")
+
+                if not title or not link:
+                    continue
+
+                results.append({
+                    "type": "paper",
+                    "category": category,
+                    "title": title,
+                    "description": abstract,
+                    "url": link,
+                    "source": "arXiv",
+                    "date": get_date(entry),
+                    "authors": ", ".join(
+                        author.get("name", "")
+                        for author in entry.get("authors", [])[:5]
+                    ),
+                    "journal": "arXiv",
+                    "image": "",
+                    "id": make_id(link, title)
+                })
+
+    return results
+
+
+# =====================================================
+# OPENALEX
+# =====================================================
+
+def reconstruct_abstract(index):
+    if not index:
+        return ""
+
+    try:
+        words = {}
+
+        for word, positions in index.items():
+            for position in positions:
+                words[position] = word
+
+        return " ".join(
+            words[position]
+            for position in sorted(words)
+        )
+
+    except Exception:
+        return ""
+
+
+def fetch_openalex():
+    results = []
+
+    for category, keywords in CATEGORIES.items():
+        query = " OR ".join(keywords[:5])
+
         params = {
-            "querytext": q, "apikey": IEEE_API_KEY, "max_records": 5,
-            "sort_field": "publication_date", "sort_order": "desc",
-            "start_year": max(since.year, year - 1), "end_year": year,
+            "search": query,
+            "per-page": 12,
+            "sort": "publication_date:desc",
+            "select": (
+                "id,doi,title,publication_date,"
+                "authorships,primary_location,"
+                "abstract_inverted_index"
+            )
         }
-        try:
-            r = SESSION.get("https://ieeexploreapi.ieee.org/api/v1/search/articles",
-                            params=params, timeout=25)
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            log.warning("IEEE «%s» ناموفق: %s", q, e)
+
+        if OPENALEX_API_KEY:
+            params["api_key"] = OPENALEX_API_KEY
+
+        response = safe_get(
+            "https://api.openalex.org/works",
+            params=params
+        )
+
+        if not response:
             continue
-        for a in data.get("articles", []):
-            url = a.get("html_url") or a.get("pdf_url") or ""
-            art = make_article("IEEE Xplore", a.get("article_title"), a.get("abstract"),
-                               url, parse_loose_date(a.get("publication_date")), None)
-            if art:
-                out.append(art)
-    return out
+
+        for work in response.json().get("results", []):
+            title = clean_text(work.get("title", ""))
+
+            if not title:
+                continue
+
+            abstract = reconstruct_abstract(
+                work.get("abstract_inverted_index")
+            )
+
+            location = work.get("primary_location") or {}
+            source = location.get("source") or {}
+
+            journal = source.get(
+                "display_name",
+                "OpenAlex"
+            )
+
+            doi = work.get("doi", "")
+            url = doi or work.get("id", "")
+
+            authors = []
+
+            for author in work.get("authorships", [])[:5]:
+                name = (
+                    author.get("author", {})
+                    .get("display_name", "")
+                )
+
+                if name:
+                    authors.append(name)
+
+            if not is_relevant(title, abstract, category):
+                continue
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "OpenAlex",
+                "date": work.get("publication_date", ""),
+                "authors": ", ".join(authors),
+                "journal": journal,
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
 
 
-# --------------------------------------------------------------------------
-# منبع ۷ (اختیاری): Springer Nature
-# --------------------------------------------------------------------------
-def fetch_springer(since):
+# =====================================================
+# CROSSREF
+# =====================================================
+
+def fetch_crossref():
+    results = []
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://api.crossref.org/works",
+            params={
+                "query": " ".join(keywords[:3]),
+                "rows": 12,
+                "sort": "published",
+                "order": "desc",
+                "mailto": CONTACT_EMAIL,
+                "select": (
+                    "title,author,DOI,published,"
+                    "container-title,URL,abstract"
+                )
+            }
+        )
+
+        if not response:
+            continue
+
+        items = response.json().get(
+            "message", {}
+        ).get("items", [])
+
+        for item in items:
+            title_list = item.get("title", [])
+
+            if not title_list:
+                continue
+
+            title = clean_text(title_list[0])
+            abstract = clean_text(item.get("abstract", ""))
+
+            if not is_relevant(title, abstract, category):
+                continue
+
+            doi = item.get("DOI", "")
+            url = (
+                "https://doi.org/" + doi
+                if doi else item.get("URL", "")
+            )
+
+            authors = []
+
+            for author in item.get("author", [])[:5]:
+                name = (
+                    author.get("given", "") + " " +
+                    author.get("family", "")
+                ).strip()
+
+                if name:
+                    authors.append(name)
+
+            date_parts = item.get(
+                "published", {}
+            ).get("date-parts", [[]])
+
+            date = ""
+
+            if date_parts and date_parts[0]:
+                date = "-".join(
+                    str(x) for x in date_parts[0]
+                )
+
+            journal_list = item.get("container-title", [])
+            journal = (
+                journal_list[0]
+                if journal_list else "Crossref"
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "Crossref",
+                "date": date,
+                "authors": ", ".join(authors),
+                "journal": journal,
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# PUBMED
+# =====================================================
+
+def fetch_pubmed():
+    results = []
+
+    queries = {
+        "برق": '"electrical engineering"[Title/Abstract]',
+        "مهندسی کامپیوتر": '"computer science"[Title/Abstract]',
+        "هوش مصنوعی": '"artificial intelligence"[Title/Abstract]',
+        "رباتیک": '"robotics"[Title/Abstract]'
+    }
+
+    for category, query in queries.items():
+        response = safe_get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+            params={
+                "db": "pubmed",
+                "term": query,
+                "retmax": 8,
+                "sort": "date",
+                "retmode": "json"
+            }
+        )
+
+        if not response:
+            continue
+
+        ids = response.json().get(
+            "esearchresult", {}
+        ).get("idlist", [])
+
+        if not ids:
+            continue
+
+        fetch_response = safe_get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+            params={
+                "db": "pubmed",
+                "id": ",".join(ids),
+                "rettype": "abstract",
+                "retmode": "xml"
+            }
+        )
+
+        if not fetch_response:
+            continue
+
+        soup = BeautifulSoup(
+            fetch_response.text,
+            "xml"
+        )
+
+        for article in soup.find_all("PubmedArticle"):
+            pmid = article.find("PMID")
+            title_tag = article.find("ArticleTitle")
+
+            if not pmid or not title_tag:
+                continue
+
+            article_id = pmid.get_text(strip=True)
+            title = clean_text(title_tag.get_text(" ", strip=True))
+
+            abstract_parts = article.find_all("AbstractText")
+            abstract = clean_text(
+                " ".join(x.get_text(" ", strip=True)
+                         for x in abstract_parts)
+            )
+
+            url = (
+                "https://pubmed.ncbi.nlm.nih.gov/"
+                + article_id + "/"
+            )
+
+            authors = []
+
+            for author in article.find_all("Author")[:5]:
+                last = author.find("LastName")
+                first = author.find("ForeName")
+
+                name = " ".join(
+                    x.get_text(strip=True)
+                    for x in (first, last) if x
+                )
+
+                if name:
+                    authors.append(name)
+
+            journal_tag = article.find("Title")
+            journal = (
+                journal_tag.get_text(strip=True)
+                if journal_tag else "PubMed"
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "PubMed / MEDLINE",
+                "date": "",
+                "authors": ", ".join(authors),
+                "journal": journal,
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# EUROPE PMC
+# =====================================================
+
+def fetch_europe_pmc():
+    results = []
+
+    queries = {
+        "برق": '"electrical engineering"',
+        "مهندسی کامپیوتر": '"computer science"',
+        "هوش مصنوعی": '"artificial intelligence"',
+        "رباتیک": 'robotics'
+    }
+
+    for category, query in queries.items():
+        response = safe_get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            params={
+                "query": query,
+                "format": "json",
+                "pageSize": 10,
+                "sort": "FIRST_PDATE_D desc"
+            }
+        )
+
+        if not response:
+            continue
+
+        for item in response.json().get("resultList", {}).get("result", []):
+            title = clean_text(item.get("title", ""))
+
+            if not title:
+                continue
+
+            abstract = clean_text(item.get("abstractText", ""))
+
+            source_id = item.get("id", "")
+            source = item.get("source", "MED")
+
+            url = (
+                f"https://europepmc.org/article/{source}/{source_id}"
+            )
+
+            authors = item.get("authorString", "")
+            journal = item.get("journalTitle", "Europe PMC")
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "Europe PMC",
+                "date": item.get("firstPublicationDate", ""),
+                "authors": authors,
+                "journal": journal,
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# DOAJ
+# =====================================================
+
+def fetch_doaj():
+    results = []
+
+    for category, keywords in CATEGORIES.items():
+        query = keywords[0]
+
+        response = safe_get(
+            "https://doaj.org/api/search/articles/" + requests.utils.quote(query),
+            params={"pageSize": 10}
+        )
+
+        if not response:
+            continue
+
+        for record in response.json().get("results", []):
+            bib = record.get("bibjson", {})
+
+            title = clean_text(bib.get("title", ""))
+            abstract = clean_text(bib.get("abstract", ""))
+
+            if not title:
+                continue
+
+            links = bib.get("link", [])
+            url = links[0].get("url", "") if links else ""
+
+            if not url:
+                continue
+
+            authors = ", ".join(
+                author.get("name", "")
+                for author in bib.get("author", [])[:5]
+            )
+
+            journal = bib.get("journal", {}).get(
+                "title", "DOAJ"
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "DOAJ",
+                "date": bib.get("year", ""),
+                "authors": authors,
+                "journal": journal,
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# SEMANTIC SCHOLAR - OPTIONAL API KEY
+# =====================================================
+
+def fetch_semantic_scholar():
+    results = []
+
+    if not SEMANTIC_SCHOLAR_API_KEY:
+        logging.info("Semantic Scholar skipped: no API key.")
+        return results
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://api.semanticscholar.org/graph/v1/paper/search",
+            params={
+                "query": keywords[0],
+                "limit": 10,
+                "fields": (
+                    "title,abstract,year,authors,url,"
+                    "venue,publicationDate"
+                )
+            },
+            headers={
+                "x-api-key": SEMANTIC_SCHOLAR_API_KEY
+            }
+        )
+
+        if not response:
+            continue
+
+        for item in response.json().get("data", []):
+            title = clean_text(item.get("title", ""))
+            abstract = clean_text(item.get("abstract", ""))
+
+            if not title:
+                continue
+
+            url = item.get("url", "")
+
+            authors = ", ".join(
+                author.get("name", "")
+                for author in item.get("authors", [])[:5]
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "Semantic Scholar",
+                "date": (
+                    item.get("publicationDate")
+                    or str(item.get("year", ""))
+                ),
+                "authors": authors,
+                "journal": item.get("venue", "Semantic Scholar"),
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# CORE - OPTIONAL API KEY
+# =====================================================
+
+def fetch_core():
+    results = []
+
+    if not CORE_API_KEY:
+        logging.info("CORE skipped: no API key.")
+        return results
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://api.core.ac.uk/v3/search/works",
+            params={
+                "q": keywords[0],
+                "limit": 10
+            },
+            headers={
+                "Authorization": f"Bearer {CORE_API_KEY}"
+            }
+        )
+
+        if not response:
+            continue
+
+        for item in response.json().get("results", []):
+            title = clean_text(item.get("title", ""))
+            abstract = clean_text(item.get("abstract", ""))
+
+            if not title:
+                continue
+
+            url = (
+                item.get("downloadUrl")
+                or item.get("sourceFulltextUrls", [""])[0]
+                or item.get("doi", "")
+            )
+
+            if not url:
+                continue
+
+            authors = ", ".join(
+                author.get("name", "")
+                for author in item.get("authors", [])[:5]
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "CORE",
+                "date": item.get("publishedDate", ""),
+                "authors": authors,
+                "journal": "CORE",
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# IEEE XPLORE - OPTIONAL API KEY
+# =====================================================
+
+def fetch_ieee():
+    results = []
+
+    if not IEEE_API_KEY:
+        logging.info("IEEE Xplore skipped: no API key.")
+        return results
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://ieeexploreapi.ieee.org/api/v1/search/articles",
+            params={
+                "apikey": IEEE_API_KEY,
+                "format": "json",
+                "max_records": 10,
+                "start_record": 1,
+                "sort_order": "desc",
+                "sort_field": "publication_year",
+                "querytext": keywords[0]
+            }
+        )
+
+        if not response:
+            continue
+
+        for item in response.json().get("articles", []):
+            title = clean_text(item.get("title", ""))
+            abstract = clean_text(item.get("abstract", ""))
+
+            if not title:
+                continue
+
+            url = (
+                item.get("html_url")
+                or item.get("pdf_url")
+                or ""
+            )
+
+            if not url:
+                continue
+
+            authors = ", ".join(
+                author.get("full_name", "")
+                for author in item.get("authors", [])[:5]
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "IEEE Xplore",
+                "date": str(item.get("publication_year", "")),
+                "authors": authors,
+                "journal": item.get("publication_title", "IEEE"),
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# SPRINGER NATURE - OPTIONAL API KEY
+# =====================================================
+
+def fetch_springer():
+    results = []
+
     if not SPRINGER_API_KEY:
-        return []
-    out = []
-    for q in ["artificial intelligence", "robotics", "electrical engineering"]:
-        try:
-            r = SESSION.get("https://api.springernature.com/meta/v2/json",
-                            params={"q": f"keyword:{q}", "api_key": SPRINGER_API_KEY, "p": 5},
-                            timeout=25)
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            log.warning("Springer «%s» ناموفق: %s", q, e)
+        logging.info("Springer skipped: no API key.")
+        return results
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://api.springernature.com/meta/v2/json",
+            params={
+                "q": keywords[0],
+                "p": 10,
+                "api_key": SPRINGER_API_KEY
+            }
+        )
+
+        if not response:
             continue
-        for rec in data.get("records", []):
-            urls = rec.get("url") or []
-            url = urls[0].get("value") if urls and isinstance(urls[0], dict) else ""
-            art = make_article("Springer Nature", rec.get("title"), rec.get("abstract"),
-                               url, parse_loose_date(rec.get("publicationDate")), None)
-            if art:
-                out.append(art)
-    return out
+
+        for item in response.json().get("records", []):
+            title = clean_text(item.get("title", ""))
+            abstract = clean_text(item.get("abstract", ""))
+
+            if not title:
+                continue
+
+            url = item.get("url", [{}])[0].get("value", "")
+
+            if not url:
+                continue
+
+            authors = ", ".join(
+                author.get("creator", "")
+                for author in item.get("creators", [])[:5]
+            )
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "Springer Nature",
+                "date": item.get("publicationDate", ""),
+                "authors": authors,
+                "journal": item.get("publicationName", "Springer"),
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
 
 
-# --------------------------------------------------------------------------
-# منبع ۸ (اختیاری): CORE
-# --------------
+# =====================================================
+# SCOPUS - OPTIONAL API KEY AND ACCESS
+# =====================================================
+
+def fetch_scopus():
+    results = []
+
+    if not ELSEVIER_API_KEY:
+        logging.info("Scopus skipped: no API key.")
+        return results
+
+    for category, keywords in CATEGORIES.items():
+        response = safe_get(
+            "https://api.elsevier.com/content/search/scopus",
+            params={
+                "query": f'TITLE-ABS-KEY("{keywords[0]}")',
+                "count": 10,
+                "sort": "coverDate",
+                "view": "STANDARD"
+            },
+            headers={
+                "X-ELS-APIKey": ELSEVIER_API_KEY,
+                "Accept": "application/json"
+            }
+        )
+
+        if not response:
+            continue
+
+        entries = response.json().get(
+            "search-results", {}
+        ).get("entry", [])
+
+        for item in entries:
+            title = clean_text(item.get("dc:title", ""))
+            abstract = clean_text(item.get("dc:description", ""))
+
+            if not title:
+                continue
+
+            url = item.get("link", [{}])[0].get("@href", "")
+
+            if not url:
+                url = item.get("prism:doi", "")
+
+                if url:
+                    url = "https://doi.org/" + url
+
+            if not url:
+                continue
+
+            results.append({
+                "type": "paper",
+                "category": category,
+                "title": title,
+                "description": abstract,
+                "url": url,
+                "source": "Scopus",
+                "date": item.get("prism:coverDate", ""),
+                "authors": item.get("dc:creator", ""),
+                "journal": item.get("prism:publicationName", "Scopus"),
+                "image": "",
+                "id": make_id(url, title)
+            })
+
+    return results
+
+
+# =====================================================
+# DUPLICATE REMOVAL
+# =====================================================
+
+def remove_duplicates(items, published):
+    unique = []
+    seen = set()
+
+    for item in items:
+        item_id = item.get("id") or make_id(
+            item.get("url", ""),
+            item.get("title", "")
+        )
+
+        if item_id in published or item_id in seen:
+            continue
+
+        if not item.get("url") or not item.get("title"):
+            continue
+
+        item["id"] = item_id
+        seen.add(item_id)
+        unique.append(item)
+
+    return unique
+
+
+# =====================================================
+# SELECT POSTS
+# =====================================================
+
+def limit_items(items):
+    selected = []
+
+    news_count = {
+        category: 0 for category in CATEGORIES
+    }
+
+    paper_count = {
+        category: 0 for category in CATEGORIES
+    }
+
+    news = [
+        item for item in items
+        if item.get("type") == "news"
+    ]
+
+    papers = [
+        item for item in items
+        if item.get("type") == "paper"
+    ]
+
+    for item in news:
+        category = item["category"]
+
+        if news_count[category] >= MAX_NEWS_PER_CATEGORY:
+            continue
+
+        selected.append(item)
+        news_count[category] += 1
+
+    for item in papers:
+        category = item["category"]
+
+        if paper_count[category] >= MAX_PAPERS_PER_CATEGORY:
+            continue
+
+        selected.append(item)
+        paper_count[category] += 1
+
+    return selected[:MAX_POSTS_PER_RUN]
+
+
+# =====================================================
+# TELEGRAM MESSAGES
+# =====================================================
+
+def build_message(item):
+    title = shorten(
+        translate_to_persian(item["title"]),
+        150
+    )
+
+    description = shorten(
+        translate_to_persian(item.get("description", "")),
+        220
+    )
+
+    category = html.escape(item["category"])
+    source = html.escape(item["source"])
+    date = html.escape(str(item.get("date", "")))
+
+    if item["type"] == "news":
+        heading = "📰 <b>خبر دانشگاهی و فناوری</b>"
+        link_label = "مشاهده خبر اصلی"
+        footer = "🌐 <b>جنوب | اخبار علم و فناوری</b>"
+    else:
+        heading = "📚 <b>مقاله علمی و پژوهشی</b>"
+        link_label = "مشاهده مقاله"
+        footer = "🌐 <b>جنوب | پژوهش و فناوری</b>"
+
+    message = (
+        f"{heading}\n"
+        "━━━━━━━━━━━━━━\n"
+        f"📌 <b>{html.escape(title)}</b>\n\n"
+    )
+
+    if description:
+        label = "📝 <b>چکیده:</b>\n" if item["type"] == "paper" else "📝 "
+        message += (
+            f"{label}{html.escape(description)}\n\n"
+        )
+
+    if item["type"] == "paper":
+        authors = shorten(item.get("authors", ""), 90)
+        journal = shorten(item.get("journal", ""), 70)
+
+        if authors:
+            message += (
+                f"👥 <b>نویسندگان:</b> "
+                f"{html.escape(authors)}\n"
+            )
+
+        if journal:
+            message += (
+                f"🏛 <b>نشریه:</b> "
+                f"{html.escape(journal)}\n"
+            )
+
+    message += (
+        f"🏷 <b>حوزه:</b> {category}\n"
+        f"🔎 <b>منبع:</b> {source}\n"
+        f"📅 <b>تاریخ:</b> {date}\n\n"
+        f"🔗 <a href=\"{html.escape(item['url'], quote=True)}\">"
+        f"{link_label}</a>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"{footer}"
+    )
+
+    return message
+
+
+# =====================================================
+# TELEGRAM API
+# =====================================================
+
+def telegram_request(method, data=None, files=None):
+    url = (
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    )
+
+    response = requests.post(
+        url,
+        data=data,
+        files=files,
+        timeout=60
+    )
+
+    try:
+        result = response.json()
+    except Exception:
+        result = {}
+
+    if not response.ok or not result.get("ok"):
+        raise RuntimeError(
+            f"Telegram API error: {result}"
+        )
+
+    return result
+
+
+def send_text(message):
+    telegram_request(
+        "sendMessage",
+        data={
+            "chat_id": CHANNEL_ID,
+            "text": message[:4000],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }
+    )
+
+
+def send_photo(photo, caption):
+    telegram_request(
+        "sendPhoto",
+        data={
+            "chat_id": CHANNEL_ID,
+            "caption": caption[:1000],
+            "parse_mode": "HTML"
+        },
+        files={
+            "photo": ("jonob.jpg", photo, "image/jpeg")
+        }
+    )
+
+
+# =====================================================
+# PUBLISH ITEM
+# =====================================================
+
+def publish_item(item):
+    message = build_message(item)
+
+    image_url = item.get("image", "")
+
+    if not image_url:
+        image_url = extract_page_image(
+            item.get("url", "")
+        )
+
+    if image_url:
+        photo = download_image(image_url)
+
+        if photo:
+            try:
+                send_photo(photo, message)
+                logging.info(
+                    "Photo published: %s",
+                    item["title"]
+                )
+                return True
+
+            except Exception as error:
+                logging.warning(
+                    "Photo sending failed: %s",
+                    error
+                )
+
+    try:
+        send_text(message)
+
+        logging.info(
+            "Text published: %s",
+            item["title"]
+        )
+
+        return True
+
+    except Exception as error:
+        logging.error(
+            "Telegram publishing failed: %s",
+            error
+        )
+
+        return False
+
+
+# =====================================================
+# MAIN
+# =====================================================
+
+def main():
+    if not BOT_TOKEN or not CHANNEL_ID:
+        raise RuntimeError(
+            "BOT_TOKEN or CHANNEL_ID is missing."
+        )
+
+    logging.info("Jonob Science Bot v6.0 started.")
+
+    published = load_published()
+
+    all_items = []
+
+    # NEWS
+    logging.info("Collecting university and technology news...")
+    all_items.extend(fetch_news())
+
+    # OPEN RESEARCH DATABASES
+    logging.info("Collecting papers from arXiv...")
+    all_items.extend(fetch_arxiv())
+
+    logging.info("Collecting papers from OpenAlex...")
+    all_items.extend(fetch_openalex())
+
+    logging.info("Collecting papers from Crossref...")
+    all_items.extend(fetch_crossref())
+
+    logging.info("Collecting papers from PubMed...")
+    all_items.extend(fetch_pubmed())
+
+    logging.info("Collecting papers from Europe PMC...")
+    all_items.extend(fetch_europe_pmc())
+
+    logging.info("Collecting papers from DOAJ...")
+    all_items.extend(fetch_doaj())
+
+    # OPTIONAL DATABASES
+    all_items.extend(fetch_semantic_scholar())
+    all_items.extend(fetch_core())
+    all_items.extend(fetch_ieee())
+    all_items.extend(fetch_springer())
+    all_items.extend(fetch_scopus())
+
+    logging.info(
+        "Total collected before filtering: %s",
+        len(all_items)
+    )
+
+    all_items = remove_duplicates(
+        all_items,
+        published
+    )
+
+    all_items.sort(
+        key=lambda item: str(item.get("date", "")),
+        reverse=True
+    )
+
+    selected = limit_items(all_items)
+
+    logging.info(
+        "Selected for publishing: %s",
+        len(selected)
+    )
+
+    successful = 0
+
+    for item in selected:
+        try:
+            if publish_item(item):
+                published.add(item["id"])
+                successful += 1
+
+            time.sleep(3)
+
+        except Exception as error:
+            logging.error(
+                "Publish error: %s",
+                error
+            )
+
+    save_published(published)
+
+    logging.info(
+        "Jonob finished. Published: %s",
+        successful
+    )
+
+
+if __name__ == "__main__":
+    main()
