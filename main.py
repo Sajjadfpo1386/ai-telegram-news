@@ -17,7 +17,7 @@ from PIL import Image
 
 # =====================================================
 # SOUTH / JONOB SCIENCE & UNIVERSITY NEWS BOT
-# VERSION 6.0
+# VERSION 6.1
 # =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -39,6 +39,8 @@ CONTACT_EMAIL = os.getenv(
 PUBLISHED_FILE = "published.json"
 
 MAX_POSTS_PER_RUN = 7
+MAX_NEWS_PER_RUN = 3
+MAX_PAPERS_PER_RUN = 4
 MAX_NEWS_PER_CATEGORY = 2
 MAX_PAPERS_PER_CATEGORY = 2
 
@@ -1465,43 +1467,44 @@ def remove_duplicates(items, published):
 # =====================================================
 
 def limit_items(items):
+    """Select a balanced mix: up to 3 university/news posts and 4 papers."""
     selected = []
-
-    news_count = {
-        category: 0 for category in CATEGORIES
+    selected_ids = set()
+    category_counts = {
+        "news": {category: 0 for category in CATEGORIES},
+        "paper": {category: 0 for category in CATEGORIES},
     }
 
-    paper_count = {
-        category: 0 for category in CATEGORIES
-    }
+    def take(item_type, target):
+        taken = 0
+        for item in items:
+            if taken >= target:
+                break
+            if item.get("type") != item_type:
+                continue
+            item_id = item.get("id") or make_id(item.get("url", ""), item.get("title", ""))
+            category = item.get("category")
+            if item_id in selected_ids or category not in CATEGORIES:
+                continue
+            cap = MAX_NEWS_PER_CATEGORY if item_type == "news" else MAX_PAPERS_PER_CATEGORY
+            if category_counts[item_type][category] >= cap:
+                continue
+            selected.append(item)
+            selected_ids.add(item_id)
+            category_counts[item_type][category] += 1
+            taken += 1
+        return taken
 
-    news = [
-        item for item in items
-        if item.get("type") == "news"
-    ]
+    news_taken = take("news", MAX_NEWS_PER_RUN)
+    papers_taken = take("paper", MAX_PAPERS_PER_RUN)
 
-    papers = [
-        item for item in items
-        if item.get("type") == "paper"
-    ]
-
-    for item in news:
-        category = item["category"]
-
-        if news_count[category] >= MAX_NEWS_PER_CATEGORY:
-            continue
-
-        selected.append(item)
-        news_count[category] += 1
-
-    for item in papers:
-        category = item["category"]
-
-        if paper_count[category] >= MAX_PAPERS_PER_CATEGORY:
-            continue
-
-        selected.append(item)
-        paper_count[category] += 1
+    # If one stream is temporarily short, fill remaining slots from the other.
+    remaining = MAX_POSTS_PER_RUN - len(selected)
+    if remaining > 0:
+        take("news", remaining)
+        remaining = MAX_POSTS_PER_RUN - len(selected)
+    if remaining > 0:
+        take("paper", remaining)
 
     return selected[:MAX_POSTS_PER_RUN]
 
