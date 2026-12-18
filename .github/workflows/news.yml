@@ -46,4 +46,4 @@ jobs:
           git add published.json
           git diff --cached --quiet || git commit -m "Update published posts"
           git push
-```
+
