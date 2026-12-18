@@ -1,17 +1,22 @@
+```yaml
 name: Jonob Science and News Bot
 
 on:
-schedule:
-  - cron: '13,28,43,58 * * * *'
-
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: jonob-science-news
+  cancel-in-progress: false
+
 jobs:
   publish-news:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -41,3 +46,4 @@ jobs:
           git add published.json
           git diff --cached --quiet || git commit -m "Update published posts"
           git push
+```
