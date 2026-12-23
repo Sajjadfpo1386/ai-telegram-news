@@ -49,6 +49,10 @@ MAX_PAPERS_PER_CATEGORY = 2
 
 REQUEST_TIMEOUT = 25
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
+MAX_PDF_SIZE = 45 * 1024 * 1024
+
+# Only these licenses allow re-uploading the file to the channel
+REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
 
 HEADERS = {
     "User-Agent": (
@@ -830,7 +834,7 @@ def fetch_openalex():
             "select": (
                 "id,doi,title,publication_date,"
                 "authorships,primary_location,"
-                "abstract_inverted_index"
+                "abstract_inverted_index,best_oa_location"
             )
         }
 
@@ -866,6 +870,8 @@ def fetch_openalex():
             doi = work.get("doi", "")
             url = doi or work.get("id", "")
 
+            oa_location = work.get("best_oa_location") or {}
+
             authors = []
 
             for author in work.get("authorships", [])[:5]:
@@ -891,6 +897,8 @@ def fetch_openalex():
                 "authors": ", ".join(authors),
                 "journal": journal,
                 "image": "",
+                "pdf_url": oa_location.get("pdf_url") or "",
+                "license": oa_location.get("license") or "",
                 "id": make_id(url, title)
             })
 
@@ -1622,6 +1630,8 @@ def limit_items(items):
             category_counts[item_type][category] += 1
             taken += 1
 
+    items = sorted(items, key=can_attach_pdf, reverse=True)
+
     take_universities(MAX_UNIVERSITY_PER_RUN)
     take("news", MAX_NEWS_PER_RUN)
     take("paper", MAX_PAPERS_PER_RUN)
@@ -1633,6 +1643,85 @@ def limit_items(items):
             take(item_type, remaining)
 
     return selected[:MAX_POSTS_PER_RUN]
+
+
+# =====================================================
+# PDF
+# =====================================================
+
+def pdf_link(item):
+    url = item.get("url", "")
+
+    if item.get("source") == "arXiv" and "/abs/" in url:
+        return url.replace("/abs/", "/pdf/")
+
+    return item.get("pdf_url", "")
+
+
+def can_attach_pdf(item):
+    return bool(
+        item.get("pdf_url")
+        and item.get("license") in REDISTRIBUTABLE_LICENSES
+    )
+
+
+def download_pdf(url):
+    try:
+        response = SESSION.get(url, timeout=60, stream=True)
+        response.raise_for_status()
+
+        data = bytearray()
+
+        for chunk in response.iter_content(65536):
+            data.extend(chunk)
+
+            if len(data) > MAX_PDF_SIZE:
+                return None
+
+        # Many sites return an HTML page instead of the file
+        if not data.startswith(b"%PDF"):
+            return None
+
+        return bytes(data)
+
+    except Exception as error:
+        logging.warning("PDF download failed: %s", error)
+        return None
+
+
+def attach_pdf(item, message_id):
+    if not can_attach_pdf(item):
+        return
+
+    pdf = download_pdf(item["pdf_url"])
+
+    if not pdf:
+        return
+
+    caption = (
+        f"📄 {shorten(item['title'], 300)}\n"
+        f"👥 {shorten(item.get('authors', ''), 200)}\n"
+        f"⚖️ {item['license'].upper()}\n"
+        f"{item['url']}"
+    )
+
+    name = re.sub(r"[^A-Za-z0-9]+", "_", item["title"]).strip("_")[:60]
+
+    try:
+        telegram_request(
+            "sendDocument",
+            data={
+                "chat_id": CHANNEL_ID,
+                "caption": caption[:1000],
+                "reply_parameters": json.dumps({"message_id": message_id})
+            },
+            files={
+                "document": (f"{name or 'article'}.pdf", pdf, "application/pdf")
+            }
+        )
+
+    except Exception as error:
+        logging.warning("PDF sending failed: %s", error)
 
 
 # =====================================================
@@ -1697,6 +1786,15 @@ def build_message(item):
         f"📅 <b>تاریخ:</b> {date}\n\n"
         f"🔗 <a href=\"{html.escape(item['url'], quote=True)}\">"
         f"{link_label}</a>\n"
+    )
+
+    if pdf_link(item):
+        message += (
+            f"📄 <a href=\"{html.escape(pdf_link(item), quote=True)}\">"
+            "PDF کامل مقاله</a>\n"
+        )
+
+    message += (
         "━━━━━━━━━━━━━━\n"
         f"{footer}"
     )
@@ -1734,7 +1832,7 @@ def telegram_request(method, data=None, files=None):
 
 
 def send_text(message):
-    telegram_request(
+    return telegram_request(
         "sendMessage",
         data={
             "chat_id": CHANNEL_ID,
@@ -1746,7 +1844,7 @@ def send_text(message):
 
 
 def send_photo(photo, caption):
-    telegram_request(
+    return telegram_request(
         "sendPhoto",
         data={
             "chat_id": CHANNEL_ID,
@@ -1778,11 +1876,12 @@ def publish_item(item):
 
         if photo:
             try:
-                send_photo(photo, message)
+                result = send_photo(photo, message)
                 logging.info(
                     "Photo published: %s",
                     item["title"]
                 )
+                attach_pdf(item, result["result"]["message_id"])
                 return True
 
             except Exception as error:
@@ -1792,13 +1891,14 @@ def publish_item(item):
                 )
 
     try:
-        send_text(message)
+        result = send_text(message)
 
         logging.info(
             "Text published: %s",
             item["title"]
         )
 
+        attach_pdf(item, result["result"]["message_id"])
         return True
 
     except Exception as error:
@@ -1905,3 +2005,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
