@@ -38,9 +38,12 @@ CONTACT_EMAIL = os.getenv(
 
 PUBLISHED_FILE = "published.json"
 
-MAX_POSTS_PER_RUN = 7
-MAX_NEWS_PER_RUN = 3
-MAX_PAPERS_PER_RUN = 4
+MAX_POSTS_PER_RUN = 8
+MAX_UNIVERSITY_PER_RUN = 5
+MAX_NEWS_PER_RUN = 1
+MAX_PAPERS_PER_RUN = 2
+UNIVERSITY_MAX_AGE_DAYS = 14
+UNIVERSITY_CATEGORY = "دانشگاه و پژوهش"
 MAX_NEWS_PER_CATEGORY = 2
 MAX_PAPERS_PER_CATEGORY = 2
 
@@ -138,35 +141,52 @@ NEWS_FEEDS = [
     ("TechXplore AI", "https://techxplore.com/rss-feed/artificial-intelligence/"),
     ("TechXplore Robotics", "https://techxplore.com/rss-feed/robotics-news/"),
 
-    # MIT
-    ("MIT News", "https://news.mit.edu/rss/topic/mit"),
-    ("MIT Artificial Intelligence", "https://news.mit.edu/rss/topic/artificial-intelligence2"),
-    ("MIT Computer Science", "https://news.mit.edu/rss/topic/computers"),
-
-    # Stanford
-    ("Stanford News", "https://news.stanford.edu/feed/"),
-
-    # Harvard
-    ("Harvard Gazette", "https://news.harvard.edu/gazette/feed/"),
-
-    # Oxford
-    ("University of Oxford", "https://www.ox.ac.uk/news/rss.xml"),
-
-    # Cambridge
-    ("University of Cambridge", "https://www.cam.ac.uk/news/rss.xml"),
-
-    # Berkeley
-    ("UC Berkeley News", "https://news.berkeley.edu/feed/"),
-
-    # ETH Zurich
-    ("ETH Zurich News", "https://ethz.ch/en/news-and-events/eth-news/news.rss.xml"),
-
     # NASA
     ("NASA News", "https://www.nasa.gov/news-release/feed/"),
 
     # Science
     ("ScienceDaily AI", "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml"),
     ("ScienceDaily Robotics", "https://www.sciencedaily.com/rss/computers_math/robotics.xml"),
+]
+
+
+# =====================================================
+# TOP-RANKED UNIVERSITIES
+# (name, domain, direct RSS feeds)
+# If the direct feeds return nothing, Google News is used.
+# =====================================================
+
+UNIVERSITIES = [
+    ("MIT", "news.mit.edu", [
+        "https://news.mit.edu/rss/topic/mit",
+        "https://news.mit.edu/rss/topic/artificial-intelligence2",
+        "https://news.mit.edu/rss/topic/computers",
+    ]),
+    ("University of Oxford", "ox.ac.uk", [
+        "https://www.ox.ac.uk/news/rss.xml",
+    ]),
+    ("Harvard", "news.harvard.edu", [
+        "https://news.harvard.edu/gazette/feed/",
+    ]),
+    ("Stanford", "news.stanford.edu", [
+        "https://news.stanford.edu/feed/",
+    ]),
+    ("University of Cambridge", "cam.ac.uk", [
+        "https://www.cam.ac.uk/news/rss.xml",
+    ]),
+    ("Caltech", "caltech.edu", [
+        "https://www.caltech.edu/about/news/rss",
+    ]),
+    ("Imperial College London", "imperial.ac.uk", []),
+    ("ETH Zurich", "ethz.ch", [
+        "https://ethz.ch/en/news-and-events/eth-news/news.rss.xml",
+    ]),
+    ("Princeton", "princeton.edu", []),
+    ("UC Berkeley", "news.berkeley.edu", [
+        "https://news.berkeley.edu/feed/",
+    ]),
+    ("Tsinghua University", "tsinghua.edu.cn", []),
+    ("National University of Singapore", "news.nus.edu.sg", []),
 ]
 
 
@@ -627,6 +647,95 @@ def fetch_news():
                 source_name,
                 error
             )
+
+    return results
+
+
+# =====================================================
+# UNIVERSITY NEWS
+# =====================================================
+
+def is_recent(entry):
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+
+    if not parsed:
+        return False
+
+    published_at = datetime(*parsed[:6], tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - published_at
+
+    return age.days <= UNIVERSITY_MAX_AGE_DAYS
+
+
+def read_entries(url, params=None):
+    response = safe_get(url, params=params)
+
+    if not response:
+        return []
+
+    return feedparser.parse(response.content).entries[:20]
+
+
+def fetch_university_news():
+    results = []
+
+    for name, domain, feeds in UNIVERSITIES:
+        entries = []
+
+        for feed_url in feeds:
+            entries.extend(read_entries(feed_url))
+
+        from_google = not entries
+
+        if from_google:
+            entries = read_entries(
+                "https://news.google.com/rss/search",
+                params={
+                    "q": f"site:{domain} when:{UNIVERSITY_MAX_AGE_DAYS}d",
+                    "hl": "en-US",
+                    "gl": "US",
+                    "ceid": "US:en"
+                }
+            )
+
+        count = 0
+
+        for entry in entries:
+            title = clean_text(entry.get("title", ""))
+            link = entry.get("link", "")
+            description = clean_text(entry.get("summary", ""))
+
+            if from_google:
+                # Google News appends " - Publisher" and has no real summary
+                title = title.rsplit(" - ", 1)[0]
+                description = ""
+
+            if not title or not link or not is_recent(entry):
+                continue
+
+            results.append({
+                "type": "university",
+                "category": (
+                    detect_category(title, description)
+                    or UNIVERSITY_CATEGORY
+                ),
+                "title": title,
+                "description": description,
+                "url": link,
+                "source": name,
+                "date": get_date(entry),
+                "image": "" if from_google else get_rss_image(entry),
+                "skip_page_image": from_google,
+                "id": make_id(link, title)
+            })
+            count += 1
+
+        logging.info(
+            "%s: %s recent items (%s)",
+            name,
+            count,
+            "Google News" if from_google else "direct feed"
+        )
 
     return results
 
@@ -1467,13 +1576,32 @@ def remove_duplicates(items, published):
 # =====================================================
 
 def limit_items(items):
-    """Select a balanced mix: up to 3 university/news posts and 4 papers."""
+    """Select university news first (one per university), then other news and papers."""
     selected = []
     selected_ids = set()
+    used_universities = set()
     category_counts = {
         "news": {category: 0 for category in CATEGORIES},
         "paper": {category: 0 for category in CATEGORIES},
     }
+
+    def take_universities(target):
+        taken = 0
+        # First pass: one per university. Second pass: allow repeats.
+        for allow_repeat in (False, True):
+            for item in items:
+                if taken >= target:
+                    return
+                if item.get("type") != "university":
+                    continue
+                if item["id"] in selected_ids:
+                    continue
+                if not allow_repeat and item["source"] in used_universities:
+                    continue
+                selected.append(item)
+                selected_ids.add(item["id"])
+                used_universities.add(item["source"])
+                taken += 1
 
     def take(item_type, target):
         taken = 0
@@ -1482,7 +1610,7 @@ def limit_items(items):
                 break
             if item.get("type") != item_type:
                 continue
-            item_id = item.get("id") or make_id(item.get("url", ""), item.get("title", ""))
+            item_id = item["id"]
             category = item.get("category")
             if item_id in selected_ids or category not in CATEGORIES:
                 continue
@@ -1493,18 +1621,16 @@ def limit_items(items):
             selected_ids.add(item_id)
             category_counts[item_type][category] += 1
             taken += 1
-        return taken
 
-    news_taken = take("news", MAX_NEWS_PER_RUN)
-    papers_taken = take("paper", MAX_PAPERS_PER_RUN)
+    take_universities(MAX_UNIVERSITY_PER_RUN)
+    take("news", MAX_NEWS_PER_RUN)
+    take("paper", MAX_PAPERS_PER_RUN)
 
-    # If one stream is temporarily short, fill remaining slots from the other.
-    remaining = MAX_POSTS_PER_RUN - len(selected)
-    if remaining > 0:
-        take("news", remaining)
+    # Fill any empty slots.
+    for item_type in ("news", "paper"):
         remaining = MAX_POSTS_PER_RUN - len(selected)
-    if remaining > 0:
-        take("paper", remaining)
+        if remaining > 0:
+            take(item_type, remaining)
 
     return selected[:MAX_POSTS_PER_RUN]
 
@@ -1528,7 +1654,7 @@ def build_message(item):
     source = html.escape(item["source"])
     date = html.escape(str(item.get("date", "")))
 
-    if item["type"] == "news":
+    if item["type"] in ("news", "university"):
         heading = "📰 <b>خبر دانشگاهی و فناوری</b>"
         link_label = "مشاهده خبر اصلی"
         footer = "🌐 <b>جنوب | اخبار علم و فناوری</b>"
@@ -1642,7 +1768,7 @@ def publish_item(item):
 
     image_url = item.get("image", "")
 
-    if not image_url:
+    if not image_url and not item.get("skip_page_image"):
         image_url = extract_page_image(
             item.get("url", "")
         )
@@ -1702,6 +1828,7 @@ def main():
 
     # NEWS
     logging.info("Collecting university and technology news...")
+    all_items.extend(fetch_university_news())
     all_items.extend(fetch_news())
 
     # OPEN RESEARCH DATABASES
