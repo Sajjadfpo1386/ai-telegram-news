@@ -79,7 +79,7 @@ PERMITTED_DOMAINS = ["news.mit.edu" ,
 "doaj.org",
 "semanticscholar.org",
 "core.ac.uk",
-"ieeexplore.ieee.org:,
+"ieeexplore.ieee.org",
 "springer.com",
 "scopus.com"                
                     ]
