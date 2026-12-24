@@ -2,7 +2,7 @@ name: Jonob Science and News Bot
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '30 5 * * *'
   workflow_dispatch:
 
 permissions:
@@ -48,3 +48,4 @@ jobs:
           git add published.json
           git diff --cached --quiet || git commit -m "Update published posts"
           git push
+          
