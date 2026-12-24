@@ -52,7 +52,7 @@ MAX_PAPERS_PER_CATEGORY = 2
 REQUEST_TIMEOUT = 25
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
 MAX_PDF_SIZE = 45 * 1024 * 1024
-MAX_TRANSLATE_CHARS = 60000
+MAX_TRANSLATE_CHARS = 30000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
@@ -83,7 +83,7 @@ PERMITTED_DOMAINS = ["news.mit.edu" ,
 "ieeexplore.ieee.org",
 "springer.com",
 "scopus.com"                
-                    ]
+                  ]
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -394,6 +394,21 @@ def save_published(published):
 # =====================================================
 
 def translate_to_persian(text):
+    """Persian text, or an error. English is never returned silently."""
+    original = clean_text(text)
+
+    for attempt in range(3):
+        time.sleep(0.5 + attempt * 5)
+        result = try_translation(original)
+
+        # Names, units and one or two words may stay as they are
+        if len(original.split()) < 3 or re.search(r"[\u0600-\u06FF]", result):
+            return result
+
+    raise RuntimeError("Translation to Persian failed.")
+
+
+def try_translation(text):
     if not text:
         return ""
 
@@ -1805,38 +1820,88 @@ def translate_article(article):
     return True
 
 
-# Mark visible text blocks and return their text
-COLLECT_JS = """() => {
-  const tags = 'p,h1,h2,h3,h4,h5,li,figcaption,blockquote,td,th';
+# Mark text blocks and return their text; formulas and images become [#n]
+COLLECT_JS = r"""() => {
+  const tags = 'p,h1,h2,h3,h4,h5,h6,li,figcaption,blockquote,td,th';
+  const keep = 'math,img,svg,picture,video';
   const root = document.querySelector('article')
     || document.querySelector('main') || document.body;
   const texts = [];
+  window.blocks = [];
   root.querySelectorAll(tags).forEach(el => {
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    const nodes = [];
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      if (node.parentElement.closest(tags) === el && node.data.trim())
-        nodes.push(node);
-    }
-    const text = nodes.map(n => n.data).join(' ').replace(/\\s+/g, ' ').trim();
-    if (/[A-Za-z]{2}/.test(text)) {
-      (window.blocks = window.blocks || []).push({el, nodes});
+    if (el.querySelector(tags) || el.closest('math,svg')) return;
+    const media = [...el.querySelectorAll(keep)]
+      .filter(m => !m.parentElement.closest(keep));
+    const copy = el.cloneNode(true);
+    [...copy.querySelectorAll(keep)]
+      .filter(m => !m.parentElement.closest(keep))
+      .forEach((m, i) => m.replaceWith(' [#' + i + '] '));
+    copy.querySelectorAll('.descriptor').forEach(d => d.remove());
+    const text = copy.textContent.replace(/\s+/g, ' ').trim();
+    if (/[A-Za-z]{2}/.test(text.replace(/\[#\d+\]/g, ''))) {
+      window.blocks.push({el, media});
       texts.push(text);
     }
   });
   return texts;
 }"""
 
-# Put the translation back; images, charts and links stay in place
-APPLY_JS = """(translated) => {
+# Rebuild each block: translated text with formulas and images in place
+APPLY_JS = r"""([translated, note]) => {
+  const digits = '۰۱۲۳۴۵۶۷۸۹';
   translated.forEach((text, i) => {
-    const block = window.blocks[i];
-    block.nodes.forEach((node, n) => node.data = n === 0 ? text : ' ');
-    block.el.dir = 'rtl';
-    block.el.style.textAlign = 'right';
+    const {el, media} = window.blocks[i];
+    const parts = text.split(/\[\s*#\s*([0-9۰-۹]+)\s*\]/);
+    const used = new Set();
+    const nodes = [];
+    parts.forEach((part, n) => {
+      if (n % 2 === 0) { nodes.push(part); return; }
+      const k = Number(part.replace(/[۰-۹]/g, d => digits.indexOf(d)));
+      if (media[k]) { nodes.push(media[k]); used.add(k); }
+    });
+    media.forEach((m, k) => { if (!used.has(k)) nodes.push(m); });
+    el.replaceChildren(...nodes);
+    el.dir = 'rtl';
+    el.style.textAlign = 'right';
   });
+  const banner = document.createElement('p');
+  banner.dir = 'rtl';
+  banner.textContent = note;
+  banner.style.cssText = 'text-align:right;padding:10px;background:#eee;color:#000';
+  document.body.prepend(banner);
 }"""
+
+
+def open_arxiv_version(item):
+    """Full-text HTML of an arXiv paper, only if it has an open license."""
+    if item.get("source") != "arXiv":
+        return item
+
+    response = safe_get(item["url"])
+
+    if not response:
+        return item
+
+    found = re.search(
+        r"creativecommons\.org/(licenses/by/|licenses/by-sa/|publicdomain/zero/)",
+        response.text
+    )
+
+    if not found:
+        return item
+
+    license_name = {
+        "licenses/by/": "cc-by",
+        "licenses/by-sa/": "cc-by-sa",
+        "publicdomain/zero/": "cc0"
+    }[found.group(1)]
+
+    return dict(
+        item,
+        url=item["url"].replace("/abs/", "/html/"),
+        pdf_url=pdf_link(item),
+        license=license_name
+    )
 
 
 def make_layout_pdf(item):
@@ -1849,7 +1914,12 @@ def make_layout_pdf(item):
 
             try:
                 page = browser.new_page(viewport={"width": 1000, "height": 1400})
-                page.goto(item["url"], wait_until="load", timeout=60000)
+                response = page.goto(
+                    item["url"], wait_until="load", timeout=60000
+                )
+
+                if response and not response.ok:
+                    return None
 
                 if not (is_permitted(page.url) or can_attach_pdf(item)):
                     return None
@@ -1866,7 +1936,7 @@ def make_layout_pdf(item):
                     used += len(text)
 
                     if used > MAX_TRANSLATE_CHARS:
-                        break
+                        return None
 
                     translated.append(" ".join(
                         translate_to_persian(chunk)
@@ -1876,7 +1946,12 @@ def make_layout_pdf(item):
                 if not translated:
                     return None
 
-                page.evaluate(APPLY_JS, translated)
+                note = (
+                    "ترجمه‌ی ماشینی از متن اصلی. "
+                    f"{(item.get('license') or '').upper()} — "
+                    f"{item.get('authors', '')} — {item['url']}"
+                )
+                page.evaluate(APPLY_JS, [translated, note])
                 page.emulate_media(media="screen")
 
                 pdf = page.pdf(
@@ -1918,8 +1993,10 @@ def make_page_pdf(item):
                 image["src"] = image["data-src"]
                 image.attrs.pop("srcset", None)
 
-        complete = translate_article(article)
-        note = "" if complete else "<p>ادامه‌ی متن به زبان اصلی است.</p>"
+        if not translate_article(article):
+            return None
+
+        note = ""
 
         content = (
             f"<h1>{html.escape(translate_to_persian(item['title']))}</h1>"
@@ -2085,8 +2162,10 @@ def make_summary_pdf(item):
         return None
 
 
-def attach_pdf(item, message_id):
+def build_pdf(item):
+    """Return (item, pdf bytes) or (item, None)."""
     pdf = None
+    item = open_arxiv_version(item)
 
     if is_permitted(item["url"]) or can_attach_pdf(item):
         pdf = make_layout_pdf(item) or make_page_pdf(item)
@@ -2094,9 +2173,11 @@ def attach_pdf(item, message_id):
     if not pdf:
         pdf = make_summary_pdf(item)
 
-    if not pdf:
-        return
+    return item, pdf
 
+
+def attach_pdf(item, pdf, message_id):
+    """Send the PDF. If that fails, remove the post too."""
     caption = (
         f"📄 {shorten(item['title'], 300)}\n"
         f"👥 {shorten(item.get('authors', ''), 200)}\n"
@@ -2119,8 +2200,12 @@ def attach_pdf(item, message_id):
             }
         )
 
-    except Exception as error:
-        logging.warning("PDF sending failed: %s", error)
+    except Exception:
+        telegram_request(
+            "deleteMessage",
+            data={"chat_id": CHANNEL_ID, "message_id": message_id}
+        )
+        raise
 
 
 # =====================================================
@@ -2190,7 +2275,7 @@ def build_message(item):
     if pdf_link(item):
         message += (
             f"📄 <a href=\"{html.escape(pdf_link(item), quote=True)}\">"
-            "PDF کامل مقاله</a>\n"
+            "PDF اصلی (انگلیسی)</a>\n"
         )
 
     message += (
@@ -2274,6 +2359,11 @@ def send_photo(photo, caption):
 
 def publish_item(item):
     message = build_message(item)
+    pdf_item, pdf = build_pdf(item)
+
+    if not pdf:
+        logging.warning("Skipped, no PDF: %s", item["title"])
+        return False
 
     image_url = item.get("image", "")
 
@@ -2292,14 +2382,15 @@ def publish_item(item):
                     "Photo published: %s",
                     item["title"]
                 )
-                attach_pdf(item, result["result"]["message_id"])
-                return True
-
             except Exception as error:
                 logging.warning(
                     "Photo sending failed: %s",
                     error
                 )
+
+            else:
+                attach_pdf(pdf_item, pdf, result["result"]["message_id"])
+                return True
 
     try:
         result = send_text(message)
@@ -2309,7 +2400,7 @@ def publish_item(item):
             item["title"]
         )
 
-        attach_pdf(item, result["result"]["message_id"])
+        attach_pdf(pdf_item, pdf, result["result"]["message_id"])
         return True
 
     except Exception as error:
