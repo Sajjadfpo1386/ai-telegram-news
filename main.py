@@ -55,7 +55,34 @@ MAX_TRANSLATE_CHARS = 25000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
-PERMITTED_DOMAINS = []
+PERMITTED_DOMAINS = ["news.mit.edu" ,
+"ox.ac.uk" ,
+ "news.harvard.edu" ,
+"news.stanford.edu" ,
+"cam.ac.uk",
+"caltech.edu",
+"imperial.ac.uk",
+"ethz.ch",
+"princeton.edu",
+"news.berkeley.edu",
+"tsinghua.edu.cn" ,
+"news.nus.edu.sg",
+"spectrum.ieee.org"
+"sciencedaily.com"
+"techxplore.com"
+"nasa.gov"   , 
+"arxiv.org",
+"openalex.org",
+"crossref.org",
+"pubmed.ncbi.nlm.nih.gov",
+"europepmc.org",
+"doaj.org",
+"semanticscholar.org",
+"core.ac.uk",
+"ieeexplore.ieee.org",
+"springer.com",
+"scopus.com"                
+                    ]
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
