@@ -1493,5 +1493,18 @@
     "title": "A new model helps AI and humans team up effectively",
     "date": "2026-12-24T12:37:56.029646+00:00",
     "status": "title_deduplication"
+  },
+  "dfa0b937d567023b2982a3ebf0a98058d5a304e1521d378e8c44051370cd3169": {
+    "title": "Many languages, one common neural code",
+    "source": "MIT",
+    "url": "https://news.mit.edu/2026/many-languages-one-common-neural-code-1123",
+    "date": "2026-12-24T12:51:47.330537+00:00",
+    "version": "9.0",
+    "status": "published"
+  },
+  "c54fe1b353e8ff864d819cf96ae99d786bb9d44c01d4116afcc1399893c3cf7f": {
+    "title": "Many languages, one common neural code",
+    "date": "2026-12-24T12:51:47.330537+00:00",
+    "status": "title_deduplication"
   }
 }
