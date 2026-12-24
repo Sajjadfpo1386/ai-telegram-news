@@ -51,6 +51,7 @@ MAX_PAPERS_PER_CATEGORY = 2
 REQUEST_TIMEOUT = 25
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
 MAX_PDF_SIZE = 45 * 1024 * 1024
+MAX_TRANSLATE_CHARS = 25000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
@@ -1679,6 +1680,64 @@ def is_permitted(url):
     )
 
 
+def split_for_translation(text, size=440):
+    """Split at sentence or word ends; translate_to_persian cuts at 450."""
+    chunks = []
+
+    while len(text) > size:
+        cut = text.rfind(". ", 0, size) + 1
+
+        if cut < size // 2:
+            cut = text.rfind(" ", 0, size)
+
+        if cut <= 0:
+            cut = size
+
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+
+    if text:
+        chunks.append(text)
+
+    return chunks
+
+
+def translate_article(article):
+    """Translate text blocks in place. Images, charts and tables stay."""
+    blocks = ["p", "h1", "h2", "h3", "h4", "li", "figcaption",
+              "blockquote", "td", "th"]
+    used = 0
+
+    for block in article.find_all(blocks):
+        # Containers are handled through their inner blocks
+        if block.find(blocks):
+            continue
+
+        text = " ".join(block.get_text(" ").split())
+
+        if not re.search(r"[A-Za-z]{2}", text):
+            continue
+
+        used += len(text)
+
+        if used > MAX_TRANSLATE_CHARS:
+            return False
+
+        translated = " ".join(
+            translate_to_persian(chunk)
+            for chunk in split_for_translation(text)
+        )
+
+        media = block.find_all(["img", "svg"])
+        block.clear()
+        block.append(translated)
+
+        for element in media:
+            block.append(element)
+
+    return True
+
+
 def make_page_pdf(item):
     """Build a PDF (text, images, charts) from a permitted article page."""
     try:
@@ -1702,15 +1761,22 @@ def make_page_pdf(item):
                 image["src"] = image["data-src"]
                 image.attrs.pop("srcset", None)
 
+        complete = translate_article(article)
+        note = "" if complete else "<p>ادامه‌ی متن به زبان اصلی است.</p>"
+
         page = (
+            "<html dir='rtl' lang='fa'>"
             "<meta charset='utf-8'><style>"
             "@page{size:A4;margin:2cm}"
-            "body{font-family:serif;line-height:1.5}"
+            "body{font-family:'Noto Naskh Arabic',serif;line-height:1.9;"
+            "text-align:right}"
             "img,svg,table{max-width:100%;height:auto}"
             "</style>"
-            f"<h1>{html.escape(item['title'])}</h1>"
+            f"<h1>{html.escape(translate_to_persian(item['title']))}</h1>"
+            "<p>ترجمه‌ی ماشینی</p>"
             f"<p>{html.escape(item['source'])} — "
-            f"{html.escape(item['url'])}</p>"
+            f"<bdi>{html.escape(item['url'])}</bdi></p>"
+            f"{note}"
             f"{article}"
         )
 
@@ -1755,14 +1821,15 @@ def download_pdf(url):
 
 
 def attach_pdf(item, message_id):
-    permitted = is_permitted(item["url"])
     pdf = None
 
-    if pdf_link(item) and (permitted or can_attach_pdf(item)):
-        pdf = download_pdf(pdf_link(item))
-
-    if not pdf and permitted:
+    if is_permitted(item["url"]):
         pdf = make_page_pdf(item)
+
+    if not pdf and pdf_link(item) and (
+        is_permitted(item["url"]) or can_attach_pdf(item)
+    ):
+        pdf = download_pdf(pdf_link(item))
 
     if not pdf:
         return
@@ -2074,3 +2141,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
