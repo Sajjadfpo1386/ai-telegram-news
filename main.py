@@ -9,6 +9,7 @@ import threading
 
 from datetime import datetime, timezone
 from io import BytesIO
+from xml.sax.saxutils import escape
 from urllib.parse import (
     urlparse, urljoin, urlunparse, parse_qsl, urlencode
 )
@@ -25,7 +26,7 @@ from PIL import Image
 # VERSION 9.0
 # =====================================================
 
-VERSION = "9.0"
+VERSION = "9.1"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
@@ -87,17 +88,24 @@ MAX_TRANSLATE_CHARS = 100000
 
 MAX_TELEGRAM_MESSAGE = 3900
 
-MAX_ARTICLE_IMAGES = 8
+MAX_ARTICLE_IMAGES = int(os.getenv("MAX_ARTICLE_IMAGES", "40"))
 
-MAX_TABLE_ROWS = 35
+MAX_TABLE_ROWS = int(os.getenv("MAX_TABLE_ROWS", "200"))
 
-MAX_TABLE_COLS = 12
+MAX_TABLE_COLS = int(os.getenv("MAX_TABLE_COLS", "20"))
 
 PRESERVE_TABLES = True
 
 PRESERVE_CAPTIONS = True
 
 PRESERVE_IMAGES = True
+
+# PDF output configuration
+PDF_OUTPUT_DIR = os.getenv("PDF_OUTPUT_DIR", "published_pdfs")
+PDF_MAX_SIZE = int(os.getenv("PDF_MAX_SIZE", str(45 * 1024 * 1024)))
+PDF_FONT_REGULAR = os.getenv("PDF_FONT_REGULAR", "")
+PDF_FONT_BOLD = os.getenv("PDF_FONT_BOLD", "")
+PDF_PAGE_SIZE = "A4"
 
 
 # =====================================================
@@ -3268,6 +3276,252 @@ def build_full_text_messages(item, article):
 
 
 # =====================================================
+# PDF DOCUMENT GENERATION
+# =====================================================
+
+
+def _pdf_prepare_text(value):
+    """Shape Persian/Arabic text for ReportLab's left-to-right canvas."""
+    text_value = str(value or "")
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(text_value))
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF Persian dependencies missing. Install arabic-reshaper and python-bidi."
+        ) from exc
+
+
+def _register_pdf_fonts():
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfbase.pdfmetrics import registerFontFamily
+
+    regular = PDF_FONT_REGULAR
+    bold = PDF_FONT_BOLD
+    candidates_regular = [
+        regular,
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    ]
+    candidates_bold = [
+        bold,
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\tahomabd.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+    ]
+    regular_path = next((x for x in candidates_regular if x and os.path.isfile(x)), None)
+    bold_path = next((x for x in candidates_bold if x and os.path.isfile(x)), None)
+    if not regular_path:
+        raise RuntimeError(
+            "No Persian-capable TTF font found. Set PDF_FONT_REGULAR to a Persian TTF font path."
+        )
+    pdfmetrics.registerFont(TTFont("SouthPersian", regular_path))
+    if bold_path:
+        pdfmetrics.registerFont(TTFont("SouthPersian-Bold", bold_path))
+    else:
+        pdfmetrics.registerFont(TTFont("SouthPersian-Bold", regular_path))
+    registerFontFamily(
+        "SouthPersian", normal="SouthPersian",
+        bold="SouthPersian-Bold", italic="SouthPersian",
+        boldItalic="SouthPersian-Bold"
+    )
+
+
+def _pdf_safe_paragraph(value):
+    value = escape(str(value or ""))
+    value = value.replace("\n", "<br/>")
+    return _pdf_prepare_text(value)
+
+
+def _pdf_page_number(canvas, doc):
+    canvas.saveState()
+    canvas.setFont("SouthPersian", 8)
+    label = _pdf_prepare_text(f"SOUTH SCIENCE  |  صفحه {doc.page}")
+    canvas.drawRightString(550, 22, label)
+    canvas.restoreState()
+
+
+def create_article_pdf(item, article, translated_blocks, translated_tables):
+    """Create a complete single PDF document for an extracted article/news item."""
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_RIGHT, TA_CENTER
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+        Image as RLImage, KeepTogether, PageBreak
+    )
+    from reportlab.lib.utils import ImageReader
+    import tempfile
+
+    _register_pdf_fonts()
+    os.makedirs(PDF_OUTPUT_DIR, exist_ok=True)
+    identity = item_identity(item)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(identity))[:80]
+    output_path = os.path.join(PDF_OUTPUT_DIR, f"south_science_{safe_id}.pdf")
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "SouthTitle", parent=styles["Title"], fontName="SouthPersian-Bold",
+        fontSize=19, leading=29, alignment=TA_RIGHT, spaceAfter=12
+    )
+    heading_style = ParagraphStyle(
+        "SouthHeading", parent=styles["Heading2"], fontName="SouthPersian-Bold",
+        fontSize=13, leading=21, alignment=TA_RIGHT, spaceBefore=12, spaceAfter=7
+    )
+    body_style = ParagraphStyle(
+        "SouthBody", parent=styles["BodyText"], fontName="SouthPersian",
+        fontSize=10.5, leading=19, alignment=TA_RIGHT,
+        spaceAfter=8, wordWrap="RTL"
+    )
+    meta_style = ParagraphStyle(
+        "SouthMeta", parent=body_style, fontSize=8.5, leading=14,
+        textColor=colors.HexColor("#555555"), spaceAfter=4
+    )
+    caption_style = ParagraphStyle(
+        "SouthCaption", parent=body_style, fontSize=8.5,
+        textColor=colors.HexColor("#555555"), alignment=TA_CENTER
+    )
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=A4,
+        rightMargin=20*mm, leftMargin=20*mm,
+        topMargin=18*mm, bottomMargin=18*mm,
+        title=str(item.get("title", "SOUTH SCIENCE")),
+        author="SOUTH SCIENCE"
+    )
+    story = []
+    title_fa = translate_long(item.get("title", ""))
+    title_en = item.get("title", "")
+    story.append(Paragraph(_pdf_safe_paragraph("SOUTH SCIENCE"), heading_style))
+    story.append(Paragraph(_pdf_safe_paragraph(title_fa), title_style))
+    if title_en and title_en != title_fa:
+        story.append(Paragraph(_pdf_safe_paragraph(title_en), meta_style))
+    meta = []
+    for key, label in (("authors", "نویسندگان"), ("journal", "نشریه"),
+                       ("source", "منبع"), ("category", "حوزه"), ("date", "تاریخ")):
+        value = item.get(key)
+        if value:
+            meta.append(f"{label}: {value}")
+    if meta:
+        story.append(Paragraph(_pdf_safe_paragraph(" | ".join(meta)), meta_style))
+    source_url = article.get("final_url") or item.get("url", "")
+    if source_url:
+        story.append(Paragraph(_pdf_safe_paragraph("پیوند منبع: " + source_url), meta_style))
+    story.append(Spacer(1, 8))
+
+    # The source extractor currently returns text blocks, tables and images separately.
+    # Keep every extracted block; no deliberate summarization or truncation is performed here.
+    for block in translated_blocks:
+        value = str(block or "").strip()
+        if not value:
+            continue
+        story.append(Paragraph(_pdf_safe_paragraph(value), body_style))
+
+    for idx, table_data in enumerate(translated_tables, 1):
+        caption = table_data.get("caption") or f"جدول {idx}"
+        story.append(Paragraph(_pdf_safe_paragraph(caption), heading_style))
+        rows = table_data.get("rows", [])
+        if rows:
+            shaped_rows = []
+            for row in rows:
+                shaped_rows.append([
+                    Paragraph(_pdf_safe_paragraph(cell), meta_style)
+                    for cell in reversed(row)
+                ])
+            tbl = Table(shaped_rows, repeatRows=1, hAlign="RIGHT")
+            tbl.setStyle(TableStyle([
+                ("FONTNAME", (0,0), (-1,-1), "SouthPersian"),
+                ("FONTSIZE", (0,0), (-1,-1), 8),
+                ("ALIGN", (0,0), (-1,-1), "RIGHT"),
+                ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+                ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#AAB2BD")),
+                ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#E8EEF2")),
+                ("LEFTPADDING", (0,0), (-1,-1), 5),
+                ("RIGHTPADDING", (0,0), (-1,-1), 5),
+                ("TOPPADDING", (0,0), (-1,-1), 5),
+                ("BOTTOMPADDING", (0,0), (-1,-1), 5),
+            ]))
+            story.extend([tbl, Spacer(1, 8)])
+
+    # Preserve all images returned by the extractor. Images are included with captions;
+    # exact in-flow placement requires source-specific DOM position mapping.
+    image_errors = []
+    for idx, image_item in enumerate(article.get("images", []), 1):
+        image_url = image_item.get("url", "")
+        image_buffer = download_image(image_url)
+        if not image_buffer:
+            image_errors.append(image_url)
+            continue
+        image_buffer.seek(0)
+        try:
+            reader = ImageReader(image_buffer)
+            iw, ih = reader.getSize()
+            max_w, max_h = 165*mm, 105*mm
+            scale = min(max_w / float(iw), max_h / float(ih), 1.0)
+            image_flowable = RLImage(image_buffer, width=iw*scale, height=ih*scale)
+            story.append(KeepTogether([
+                image_flowable,
+                Paragraph(_pdf_safe_paragraph(image_item.get("caption") or f"تصویر {idx}"), caption_style),
+                Spacer(1, 8)
+            ]))
+        except Exception as exc:
+            image_errors.append(f"{image_url} ({exc})")
+
+    if image_errors:
+        raise RuntimeError(
+            "Some article images could not be embedded; refusing incomplete PDF: "
+            + "; ".join(image_errors[:5])
+        )
+
+    story.append(Spacer(1, 12))
+    story.append(Paragraph(
+        _pdf_safe_paragraph("پایان سند | SOUTH SCIENCE | مجوز/وضعیت: " + str(article.get("license", "نامشخص"))),
+        meta_style
+    ))
+    doc.build(story, onFirstPage=_pdf_page_number, onLaterPages=_pdf_page_number)
+
+    if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+        raise RuntimeError("PDF generation failed")
+    if os.path.getsize(output_path) > PDF_MAX_SIZE:
+        os.remove(output_path)
+        raise RuntimeError(f"PDF exceeds configured size limit ({PDF_MAX_SIZE} bytes)")
+    return output_path
+
+
+def send_document(file_path, caption=""):
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError(file_path)
+    if os.path.getsize(file_path) > PDF_MAX_SIZE:
+        raise ValueError("PDF is larger than configured Telegram upload limit")
+    with open(file_path, "rb") as document_file:
+        return telegram_request(
+            "sendDocument",
+            data={"chat_id": CHANNEL_ID, "caption": caption[:1000]},
+            files={"document": (os.path.basename(file_path), document_file, "application/pdf")}
+        )
+
+
+def build_pdf_intro(item):
+    title = translate_long(item.get("title", ""))
+    parts = ["🔬 SOUTH SCIENCE", "━━━━━━━━━━━━━━━━━━", "📌 " + title]
+    if item.get("source"):
+        parts.append("🔎 منبع: " + str(item["source"]))
+    if item.get("date"):
+        parts.append("📅 تاریخ: " + str(item["date"]))
+    parts.extend(["", "📄 نسخه کامل فارسی در فایل PDF پیوست شده است.", item.get("final_url") or item.get("url", "")])
+    return "\n".join(parts)[:1000]
+
+
+# =====================================================
 # TELEGRAM API
 # =====================================================
 
@@ -3640,67 +3894,70 @@ def publish_text_messages(item, messages):
 
 def publish_item(item):
 
-    logger.info(
-        "Preparing article: %s",
-        item.get("title", "")
-    )
+    logger.info("Preparing full PDF publication: %s", item.get("title", ""))
 
     if item.get("source") == "arXiv":
-
         article = extract_arxiv_full_text(item)
-
     else:
-
         article = extract_full_article(item)
 
     if not article:
-
-        logger.warning(
-            "Full text or permission unavailable: %s",
-            item.get("url")
-        )
-
+        logger.warning("Full text or permission unavailable: %s", item.get("url"))
         return False
 
     try:
-
-        messages = build_full_text_messages(
-            item,
-            article
-        )
-
+        translated_blocks, translated_tables = translate_article_content(article)
+        pdf_path = create_article_pdf(item, article, translated_blocks, translated_tables)
+        intro = build_pdf_intro(item)
     except Exception as exc:
-
-        logger.error(
-            "Translation/build failed: %s",
-            exc
-        )
-
+        logger.exception("Translation/PDF build failed: %s", exc)
         return False
 
-    if not publish_text_messages(
-        item,
-        messages
-    ):
+    item_id = item_identity(item)
+    fingerprint_source = json.dumps({
+        "title": item.get("title", ""),
+        "blocks": translated_blocks,
+        "tables": translated_tables,
+        "images": [x.get("url", "") for x in article.get("images", [])]
+    }, ensure_ascii=False, sort_keys=True)
+    fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+    record = get_publication_record(item_id) or {}
+
+    # Send the introduction once, then the document. Resume state prevents duplicate intro.
+    if record.get("fingerprint") != fingerprint:
+        record = {"fingerprint": fingerprint, "intro_sent": False, "document_sent": False}
+        state = load_publication_state()
+        state[item_id] = record
+        save_publication_state(state)
+
+    try:
+        if not record.get("intro_sent"):
+            send_text(intro)
+            record["intro_sent"] = True
+            state = load_publication_state()
+            state[item_id] = record
+            save_publication_state(state)
+            time.sleep(TELEGRAM_MESSAGE_DELAY)
+
+        if not record.get("document_sent"):
+            result = send_document(pdf_path, caption="📄 مقاله/خبر کامل فارسی | SOUTH SCIENCE")
+            record["document_sent"] = True
+            record["telegram_document_message_id"] = (
+                result.get("result", {}).get("message_id")
+            )
+            state = load_publication_state()
+            state[item_id] = record
+            save_publication_state(state)
+
+        clear_publication_record(item_id)
+        logger.info("Full PDF published: %s", pdf_path)
+        return True
+    except Exception as exc:
+        logger.exception("PDF delivery failed; publication can be retried: %s", exc)
+        state = load_publication_state()
+        state[item_id] = record
+        save_publication_state(state)
         return False
-
-    images = article.get(
-        "images",
-        []
-    )
-
-    publish_article_images(images)
-
-    clear_publication_record(
-        item_identity(item)
-    )
-
-    logger.info(
-        "Full article published: %s",
-        item.get("title", "")
-    )
-
-    return True
 
 
 # =====================================================
