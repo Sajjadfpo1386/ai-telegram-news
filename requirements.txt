@@ -6,3 +6,4 @@ lxml
 
 readability-lxml
 weasyprint>=68
+playwright
