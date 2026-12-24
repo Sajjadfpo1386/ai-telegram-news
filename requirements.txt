@@ -3,3 +3,6 @@ feedparser
 beautifulsoup4
 Pillow
 lxml
+
+readability-lxml
+weasyprint>=68
