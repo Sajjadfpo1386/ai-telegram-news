@@ -52,11 +52,38 @@ MAX_PAPERS_PER_CATEGORY = 2
 REQUEST_TIMEOUT = 25
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
 MAX_PDF_SIZE = 45 * 1024 * 1024
-MAX_TRANSLATE_CHARS = 25000
+MAX_TRANSLATE_CHARS = 60000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
-PERMITTED_DOMAINS = []
+PERMITTED_DOMAINS = ["news.mit.edu" ,
+"ox.ac.uk" ,
+ "news.harvard.edu" ,
+"news.stanford.edu" ,
+"cam.ac.uk",
+"caltech.edu",
+"imperial.ac.uk",
+"ethz.ch",
+"princeton.edu",
+"news.berkeley.edu",
+"tsinghua.edu.cn" ,
+"news.nus.edu.sg",
+"spectrum.ieee.org"
+"sciencedaily.com"
+"techxplore.com"
+"nasa.gov"   , 
+"arxiv.org",
+"openalex.org",
+"crossref.org",
+"pubmed.ncbi.nlm.nih.gov",
+"europepmc.org",
+"doaj.org",
+"semanticscholar.org",
+"core.ac.uk",
+"ieeexplore.ieee.org",
+"springer.com",
+"scopus.com"                
+                    ]
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -1778,16 +1805,106 @@ def translate_article(article):
     return True
 
 
+# Mark visible text blocks and return their text
+COLLECT_JS = """() => {
+  const tags = 'p,h1,h2,h3,h4,h5,li,figcaption,blockquote,td,th';
+  const root = document.querySelector('article')
+    || document.querySelector('main') || document.body;
+  const texts = [];
+  root.querySelectorAll(tags).forEach(el => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement.closest(tags) === el && node.data.trim())
+        nodes.push(node);
+    }
+    const text = nodes.map(n => n.data).join(' ').replace(/\\s+/g, ' ').trim();
+    if (/[A-Za-z]{2}/.test(text)) {
+      (window.blocks = window.blocks || []).push({el, nodes});
+      texts.push(text);
+    }
+  });
+  return texts;
+}"""
+
+# Put the translation back; images, charts and links stay in place
+APPLY_JS = """(translated) => {
+  translated.forEach((text, i) => {
+    const block = window.blocks[i];
+    block.nodes.forEach((node, n) => node.data = n === 0 ? text : ' ');
+    block.el.dir = 'rtl';
+    block.el.style.textAlign = 'right';
+  });
+}"""
+
+
+def make_layout_pdf(item):
+    """Print the real page (layout, images, charts) with translated text."""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch()
+
+            try:
+                page = browser.new_page(viewport={"width": 1000, "height": 1400})
+                page.goto(item["url"], wait_until="load", timeout=60000)
+
+                if not (is_permitted(page.url) or can_attach_pdf(item)):
+                    return None
+
+                # Scroll so that lazy images and charts get loaded
+                for _ in range(20):
+                    page.mouse.wheel(0, 1200)
+                    page.wait_for_timeout(300)
+
+                translated = []
+                used = 0
+
+                for text in page.evaluate(COLLECT_JS):
+                    used += len(text)
+
+                    if used > MAX_TRANSLATE_CHARS:
+                        break
+
+                    translated.append(" ".join(
+                        translate_to_persian(chunk)
+                        for chunk in split_for_translation(text)
+                    ))
+
+                if not translated:
+                    return None
+
+                page.evaluate(APPLY_JS, translated)
+                page.emulate_media(media="screen")
+
+                pdf = page.pdf(
+                    format="A4",
+                    print_background=True,
+                    scale=0.75
+                )
+
+            finally:
+                browser.close()
+
+        return pdf if len(pdf) <= MAX_PDF_SIZE else None
+
+    except Exception as error:
+        logging.warning("Layout PDF failed: %s", error)
+        return None
+
+
 def make_page_pdf(item):
     """Build a PDF (text, images, charts) from a permitted article page."""
     try:
         from readability import Document
-        from weasyprint import HTML
-        from weasyprint.urls import URLFetcher
-
         response = safe_get(item["url"])
 
-        if not response or not is_permitted(response.url):
+        # Open-licensed articles may sit on any publisher's site
+        if not response or not (
+            is_permitted(response.url) or can_attach_pdf(item)
+        ):
             return None
 
         article = BeautifulSoup(
@@ -1804,30 +1921,14 @@ def make_page_pdf(item):
         complete = translate_article(article)
         note = "" if complete else "<p>ادامه‌ی متن به زبان اصلی است.</p>"
 
-        page = (
-            "<html dir='rtl' lang='fa'>"
-            "<meta charset='utf-8'><style>"
-            "@page{size:A4;margin:2cm}"
-            "body{font-family:'Noto Naskh Arabic',serif;line-height:1.9;"
-            "text-align:right}"
-            "img,svg,table{max-width:100%;height:auto}"
-            "</style>"
+        content = (
             f"<h1>{html.escape(translate_to_persian(item['title']))}</h1>"
-            "<p>ترجمه‌ی ماشینی</p>"
-            f"<p>{html.escape(item['source'])} — "
-            f"<bdi>{html.escape(item['url'])}</bdi></p>"
-            f"{note}"
-            f"{article}"
+            f"<div class='glass small'>{html.escape(item['source'])} — "
+            f"<bdi>{html.escape(item['url'])}</bdi><br>ترجمه‌ی ماشینی"
+            f"</div>{note}<div class='glass article'>{article}</div>"
         )
 
-        pdf = HTML(
-            string=page,
-            base_url=response.url,
-            url_fetcher=URLFetcher(
-                timeout=20,
-                allowed_protocols=["http", "https", "data"]
-            )
-        ).write_pdf()
+        pdf = render_pdf(content, base_url=response.url)
 
         return pdf if len(pdf) <= MAX_PDF_SIZE else None
 
@@ -1873,49 +1974,39 @@ def translate_long(text):
     )
 
 
-def make_summary_pdf(item):
-    """Persian summary sheet: paper abstract or a short news excerpt."""
-    try:
-        from pathlib import Path
-        from weasyprint import HTML
-        from weasyprint.text.fonts import FontConfiguration
+def render_pdf(content, base_url=None):
+    """Put content into the channel design (logo, font, background)."""
+    from weasyprint import HTML
+    from weasyprint.text.fonts import FontConfiguration
+    from weasyprint.urls import URLFetcher
 
-        font_css = ""
+    def data_url(path, mime):
+        with open(path, "rb") as file:
+            return f"data:{mime};base64," + base64.b64encode(file.read()).decode()
 
-        for weight, file_name in (
-            (400, "Graphik_Arabic.otf"),
-            (500, "Graphik_Arabic_Medium.otf"),
-            (700, "Graphik_Arabic_Bold.otf")
-        ):
-            path = Path("fonts", file_name).resolve()
+    font_css = ""
 
-            if path.exists():
-                font_css += (
-                    "@font-face {font-family: 'Graphik Arabic';"
-                    f"font-weight: {weight}; src: url('{path.as_uri()}');}}"
-                )
-            else:
-                logging.warning("Font file missing: %s", path)
+    for weight, file_name in (
+        (400, "Graphik_Arabic.otf"),
+        (500, "Graphik_Arabic_Medium.otf"),
+        (700, "Graphik_Arabic_Bold.otf")
+    ):
+        path = os.path.join("fonts", file_name)
 
-        is_paper = item["type"] == "paper"
-        description = item.get("description", "")
+        if os.path.exists(path):
+            font_css += (
+                "@font-face {font-family: 'Graphik Arabic';"
+                f"font-weight: {weight}; src: url('{data_url(path, 'font/otf')}');}}"
+            )
+        else:
+            logging.warning("Font file missing: %s", path)
 
-        if not is_paper:
-            description = shorten(description, 400)
+    logo = ""
 
-        title = html.escape(translate_to_persian(item["title"]))
-        body = html.escape(translate_long(description))
-        heading = "چکیده" if is_paper else "خلاصه‌ی خبر"
-        authors = html.escape(item.get("authors", ""))
+    if os.path.exists(LOGO_FILE):
+        logo = f'<img class="logo" src="{data_url(LOGO_FILE, "image/png")}">'
 
-        logo = ""
-
-        if os.path.exists(LOGO_FILE):
-            with open(LOGO_FILE, "rb") as file:
-                data = base64.b64encode(file.read()).decode()
-            logo = f'<img src="data:image/png;base64,{data}">'
-
-        page = f"""<html dir="rtl" lang="fa"><meta charset="utf-8"><style>
+    page = f"""<html dir="rtl" lang="fa"><meta charset="utf-8"><style>
 {font_css}
 @page {{
   size: A4; margin: 0;
@@ -1932,7 +2023,7 @@ body {{ font-family: 'Graphik Arabic', 'Noto Naskh Arabic', sans-serif; line-hei
 .glass {{ background: rgba(255,255,255,0.09);
           border: 1px solid rgba(255,255,255,0.25);
           border-radius: 14px; padding: 14px 20px; margin-bottom: 14px; }}
-.brand img {{ height: 38px; vertical-align: middle; margin-left: 12px; }}
+.brand .logo {{ height: 38px; vertical-align: middle; margin-left: 12px; }}
 .brand {{ font-size: 14pt; }}
 h1, h2 {{ font-weight: 700; }}
 .brand {{ font-weight: 500; }}
@@ -1942,11 +2033,41 @@ h2 {{ font-size: 13pt; margin: 0 0 6px; color: #c9b8ff; }}
 .cards .glass {{ flex: 1; font-size: 10pt; }}
 .small {{ font-size: 9pt; color: #b9bbdd; overflow-wrap: anywhere; }}
 a {{ color: #c9b8ff; }}
+
+img, table {{ max-width: 100%; height: auto; }}
+.article {{ overflow-wrap: anywhere; }}
 </style>
 <div class="footer">{PDF_FOOTER_TEXT}</div>
 <div class="sheet">
 <div class="glass brand">{logo}{PDF_BRAND_TEXT}</div>
-<h1>{title}</h1>
+{content}
+</div>"""
+
+    return HTML(
+        string=page,
+        base_url=base_url,
+        url_fetcher=URLFetcher(
+            timeout=20,
+            allowed_protocols=["http", "https", "data"]
+        )
+    ).write_pdf(font_config=FontConfiguration())
+
+
+def make_summary_pdf(item):
+    """Persian summary sheet: paper abstract or a short news excerpt."""
+    try:
+        is_paper = item["type"] == "paper"
+        description = item.get("description", "")
+
+        if not is_paper:
+            description = shorten(description, 400)
+
+        title = html.escape(translate_to_persian(item["title"]))
+        body = html.escape(translate_long(description))
+        heading = "چکیده" if is_paper else "خلاصه‌ی خبر"
+        authors = html.escape(item.get("authors", ""))
+
+        content = f"""<h1>{title}</h1>
 <div class="cards">
 <div class="glass"><h2>منبع</h2><bdi>{html.escape(item["source"])}</bdi></div>
 <div class="glass"><h2>تاریخ</h2><bdi>{html.escape(str(item.get("date", "")) or "—")}</bdi></div>
@@ -1955,12 +2076,9 @@ a {{ color: #c9b8ff; }}
 {f'<div class="glass"><h2>{heading}</h2>{body}</div>' if body else ""}
 {f'<div class="glass"><h2>نویسندگان</h2><bdi>{authors}</bdi></div>' if authors else ""}
 <div class="glass small"><a href="{html.escape(item["url"], quote=True)}">مشاهده‌ی متن اصلی</a><br>
-<bdi>{html.escape(item["url"])}</bdi><br>ترجمه‌ی ماشینی</div>
-</div>"""
+<bdi>{html.escape(item["url"])}</bdi><br>ترجمه‌ی ماشینی</div>"""
 
-        return HTML(string=page).write_pdf(
-            font_config=FontConfiguration()
-        )
+        return render_pdf(content)
 
     except Exception as error:
         logging.warning("PDF creation failed: %s", error)
@@ -1970,8 +2088,8 @@ a {{ color: #c9b8ff; }}
 def attach_pdf(item, message_id):
     pdf = None
 
-    if is_permitted(item["url"]):
-        pdf = make_page_pdf(item)
+    if is_permitted(item["url"]) or can_attach_pdf(item):
+        pdf = make_layout_pdf(item) or make_page_pdf(item)
 
     if not pdf:
         pdf = make_summary_pdf(item)
