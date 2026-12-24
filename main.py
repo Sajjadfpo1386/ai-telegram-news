@@ -39,11 +39,11 @@ CONTACT_EMAIL = os.getenv(
 
 PUBLISHED_FILE = "published.json"
 
-MAX_POSTS_PER_RUN = 6
+MAX_POSTS_PER_RUN = 7
 MAX_UNIVERSITY_PER_RUN = 5
 MAX_NEWS_PER_RUN = 0
-MAX_PAPERS_PER_RUN = 1
-UNIVERSITY_MAX_AGE_DAYS = 14
+MAX_PAPERS_PER_RUN = 2
+UNIVERSITY_MAX_AGE_DAYS = 60
 UNIVERSITY_CATEGORY = "دانشگاه و پژوهش"
 MAX_NEWS_PER_CATEGORY = 2
 MAX_PAPERS_PER_CATEGORY = 2
@@ -55,34 +55,7 @@ MAX_TRANSLATE_CHARS = 25000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
-PERMITTED_DOMAINS = ["news.mit.edu" ,
-"ox.ac.uk" ,
- "news.harvard.edu" ,
-"news.stanford.edu" ,
-"cam.ac.uk",
-"caltech.edu",
-"imperial.ac.uk",
-"ethz.ch",
-"princeton.edu",
-"news.berkeley.edu",
-"tsinghua.edu.cn" ,
-"news.nus.edu.sg",
-"spectrum.ieee.org"
-"sciencedaily.com"
-"techxplore.com"
-"nasa.gov"   , 
-"arxiv.org",
-"openalex.org",
-"crossref.org",
-"pubmed.ncbi.nlm.nih.gov",
-"europepmc.org",
-"doaj.org",
-"semanticscholar.org",
-"core.ac.uk",
-"ieeexplore.ieee.org",
-"springer.com",
-"scopus.com"                
-                    ]
+PERMITTED_DOMAINS = []
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -364,14 +337,14 @@ def safe_get(url, params=None, headers=None, timeout=None):
 
 def load_published():
     if not os.path.exists(PUBLISHED_FILE):
-        return set()
+        return {}
 
     try:
         with open(PUBLISHED_FILE, "r", encoding="utf-8") as file:
-            return set(json.load(file))
+            return dict.fromkeys(json.load(file))
 
     except Exception:
-        return set()
+        return {}
 
 
 def save_published(published):
@@ -710,7 +683,7 @@ def read_entries(url, params=None):
     if not response:
         return []
 
-    return feedparser.parse(response.content).entries[:20]
+    return feedparser.parse(response.content).entries[:50]
 
 
 def fetch_university_news():
@@ -791,7 +764,7 @@ def fetch_arxiv():
                 params={
                     "search_query": query,
                     "start": 0,
-                    "max_results": 8,
+                    "max_results": 30,
                     "sortBy": "submittedDate",
                     "sortOrder": "descending"
                 }
@@ -2014,24 +1987,36 @@ def telegram_request(method, data=None, files=None):
         f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     )
 
-    response = requests.post(
-        url,
-        data=data,
-        files=files,
-        timeout=60
-    )
+    for attempt in range(4):
+        try:
+            response = requests.post(
+                url,
+                data=data,
+                files=files,
+                timeout=60
+            )
+        except requests.ConnectionError:
+            if attempt == 3:
+                raise
+            time.sleep(10)
+            continue
 
-    try:
-        result = response.json()
-    except Exception:
-        result = {}
+        try:
+            result = response.json()
+        except Exception:
+            result = {}
 
-    if not response.ok or not result.get("ok"):
-        raise RuntimeError(
-            f"Telegram API error: {result}"
-        )
+        if response.ok and result.get("ok"):
+            return result
 
-    return result
+        if response.status_code == 429 and attempt < 3:
+            wait = result.get("parameters", {}).get("retry_after", 10)
+            time.sleep(wait + 1)
+            continue
+
+        break
+
+    raise RuntimeError(f"Telegram API error: {result}")
 
 
 def send_text(message):
@@ -2117,6 +2102,15 @@ def publish_item(item):
 # MAIN
 # =====================================================
 
+def safe_fetch(function):
+    try:
+        return function()
+
+    except Exception as error:
+        logging.warning("%s failed: %s", function.__name__, error)
+        return []
+
+
 def main():
     if not BOT_TOKEN or not CHANNEL_ID:
         raise RuntimeError(
@@ -2131,44 +2125,45 @@ def main():
 
     # NEWS
     logging.info("Collecting university and technology news...")
-    all_items.extend(fetch_university_news())
-    all_items.extend(fetch_news())
+    all_items.extend(safe_fetch(fetch_university_news))
+    all_items.extend(safe_fetch(fetch_news))
 
     # OPEN RESEARCH DATABASES
     logging.info("Collecting papers from arXiv...")
-    all_items.extend(fetch_arxiv())
+    all_items.extend(safe_fetch(fetch_arxiv))
 
     logging.info("Collecting papers from OpenAlex...")
-    all_items.extend(fetch_openalex())
+    all_items.extend(safe_fetch(fetch_openalex))
 
     logging.info("Collecting papers from Crossref...")
-    all_items.extend(fetch_crossref())
+    all_items.extend(safe_fetch(fetch_crossref))
 
     logging.info("Collecting papers from PubMed...")
-    all_items.extend(fetch_pubmed())
+    all_items.extend(safe_fetch(fetch_pubmed))
 
     logging.info("Collecting papers from Europe PMC...")
-    all_items.extend(fetch_europe_pmc())
+    all_items.extend(safe_fetch(fetch_europe_pmc))
 
     logging.info("Collecting papers from DOAJ...")
-    all_items.extend(fetch_doaj())
+    all_items.extend(safe_fetch(fetch_doaj))
 
     # OPTIONAL DATABASES
-    all_items.extend(fetch_semantic_scholar())
-    all_items.extend(fetch_core())
-    all_items.extend(fetch_ieee())
-    all_items.extend(fetch_springer())
-    all_items.extend(fetch_scopus())
+    all_items.extend(safe_fetch(fetch_semantic_scholar))
+    all_items.extend(safe_fetch(fetch_core))
+    all_items.extend(safe_fetch(fetch_ieee))
+    all_items.extend(safe_fetch(fetch_springer))
+    all_items.extend(safe_fetch(fetch_scopus))
 
     logging.info(
         "Total collected before filtering: %s",
         len(all_items)
     )
 
-    all_items = remove_duplicates(
-        all_items,
-        published
-    )
+    # Keep everything, so old items can fill empty slots
+    everything = remove_duplicates(all_items, {})
+    all_items = [i for i in everything if i["id"] not in published]
+
+    logging.info("New (unpublished) items: %s", len(all_items))
 
     all_items.sort(
         key=lambda item: str(item.get("date", "")),
@@ -2176,6 +2171,14 @@ def main():
     )
 
     selected = limit_items(all_items)
+
+    # Last resort: repeat old posts, the longest-ago published first
+    order = {item_id: n for n, item_id in enumerate(published)}
+    repeats = sorted(
+        (i for i in everything if i["id"] in published),
+        key=lambda i: order[i["id"]]
+    )
+    selected += repeats[:30]
 
     logging.info(
         "Selected for publishing: %s",
@@ -2190,7 +2193,8 @@ def main():
 
         try:
             if publish_item(item):
-                published.add(item["id"])
+                published.pop(item["id"], None)
+                published[item["id"]] = None
                 successful += 1
 
             time.sleep(3)
