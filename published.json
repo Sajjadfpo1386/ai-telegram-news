@@ -1454,5 +1454,31 @@
     "title": "It’s official: For the first time in decades, U.S. is sick with measles",
     "date": "2026-12-24T11:49:28.188226+00:00",
     "status": "title_deduplication"
+  },
+  "12d55e7e931a1f396931bb60ea001f3a826f695951741b9050c35d91c32297e8": {
+    "title": "Could AI be used to predict pregnancy complications?",
+    "source": "MIT",
+    "url": "https://news.mit.edu/2026/could-ai-be-used-predict-pregnancy-complications-1203",
+    "date": "2026-12-24T12:17:28.648046+00:00",
+    "version": "9.0",
+    "status": "published"
+  },
+  "6f7bf71854d575ee6178fdc94b2ebe34afbdb97309a68a7725fb729bf2a4f95e": {
+    "title": "Could AI be used to predict pregnancy complications?",
+    "date": "2026-12-24T12:17:28.648046+00:00",
+    "status": "title_deduplication"
+  },
+  "1f47b030a0d355093e75b73940bcc031970ae89785ae480062bd5d4fe28599d8": {
+    "title": "Harvard-led team receives $12 million in federal funds to advance quantum computing with AI",
+    "source": "Harvard",
+    "url": "https://news.harvard.edu/gazette/story/2026/11/harvard-led-team-receives-12-million-in-federal-funds-to-advance-quantum-computing-with-ai/",
+    "date": "2026-12-24T12:18:47.120544+00:00",
+    "version": "9.0",
+    "status": "published"
+  },
+  "e2c2384409248fcc81153a6b8c4c7075c870669157af8ce527a1713e14e4f8d2": {
+    "title": "Harvard-led team receives $12 million in federal funds to advance quantum computing with AI",
+    "date": "2026-12-24T12:18:47.120544+00:00",
+    "status": "title_deduplication"
   }
 }
