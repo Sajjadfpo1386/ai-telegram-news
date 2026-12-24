@@ -1673,7 +1673,12 @@ def limit_items(items):
         if remaining > 0:
             take(item_type, remaining)
 
-    return selected[:MAX_POSTS_PER_RUN]
+    # Backups: used when slots are empty or a post fails
+    selected = selected[:MAX_POSTS_PER_RUN]
+    chosen = {item["id"] for item in selected}
+    backups = [item for item in items if item["id"] not in chosen]
+
+    return selected + backups[:20]
 
 
 # =====================================================
@@ -2153,6 +2158,9 @@ def main():
     successful = 0
 
     for item in selected:
+        if successful >= MAX_POSTS_PER_RUN:
+            break
+
         try:
             if publish_item(item):
                 published.add(item["id"])
