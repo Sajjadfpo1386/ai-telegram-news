@@ -1,4 +1,5 @@
 import os
+import base64
 import re
 import json
 import time
@@ -55,34 +56,7 @@ MAX_TRANSLATE_CHARS = 25000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
-PERMITTED_DOMAINS = ["news.mit.edu" ,
-"ox.ac.uk" ,
- "news.harvard.edu" ,
-"news.stanford.edu" ,
-"cam.ac.uk",
-"caltech.edu",
-"imperial.ac.uk",
-"ethz.ch",
-"princeton.edu",
-"news.berkeley.edu",
-"tsinghua.edu.cn" ,
-"news.nus.edu.sg",
-"spectrum.ieee.org"
-"sciencedaily.com"
-"techxplore.com"
-"nasa.gov"   , 
-"arxiv.org",
-"openalex.org",
-"crossref.org",
-"pubmed.ncbi.nlm.nih.gov",
-"europepmc.org",
-"doaj.org",
-"semanticscholar.org",
-"core.ac.uk",
-"ieeexplore.ieee.org",
-"springer.com",
-"scopus.com"                
-                    ]
+PERMITTED_DOMAINS = []
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -791,7 +765,7 @@ def fetch_arxiv():
                 params={
                     "search_query": query,
                     "start": 0,
-                    "max_results": 30,
+                    "max_results": 100,
                     "sortBy": "submittedDate",
                     "sortOrder": "descending"
                 }
@@ -801,6 +775,7 @@ def fetch_arxiv():
                 continue
 
             feed = feedparser.parse(response.content)
+            time.sleep(3)
 
             for entry in feed.entries:
                 title = clean_text(entry.get("title", ""))
@@ -1589,6 +1564,12 @@ def fetch_scopus():
 # DUPLICATE REMOVAL
 # =====================================================
 
+def title_id(title):
+    """Same title from another site or link counts as a duplicate."""
+    normalized = re.sub(r"\W+", "", clean_text(title).lower())
+    return make_id("", "title:" + normalized)
+
+
 def remove_duplicates(items, published):
     unique = []
     seen = set()
@@ -1599,14 +1580,16 @@ def remove_duplicates(items, published):
             item.get("title", "")
         )
 
-        if item_id in published or item_id in seen:
+        key = title_id(item.get("title", ""))
+
+        if {item_id, key} & (seen | set(published)):
             continue
 
         if not item.get("url") or not item.get("title"):
             continue
 
         item["id"] = item_id
-        seen.add(item_id)
+        seen.update((item_id, key))
         unique.append(item)
 
     return unique
@@ -1877,25 +1860,121 @@ def download_pdf(url):
         return None
 
 
-PDFS_SENT = 0
-MAX_PDFS_PER_RUN = 1
+# Text printed at the top and bottom of every PDF
+PDF_BRAND_TEXT = "جنوب | علم و فناوری"
+PDF_FOOTER_TEXT = "تهیه‌شده برای کانال جنوب"
+LOGO_FILE = "logo.png"
+
+
+def translate_long(text):
+    return " ".join(
+        translate_to_persian(chunk)
+        for chunk in split_for_translation(clean_text(text))
+    )
+
+
+def make_summary_pdf(item):
+    """Persian summary sheet: paper abstract or a short news excerpt."""
+    try:
+        from pathlib import Path
+        from weasyprint import HTML
+        from weasyprint.text.fonts import FontConfiguration
+
+        font_css = ""
+
+        for weight, file_name in (
+            (400, "Graphik_Arabic.otf"),
+            (500, "Graphik_Arabic_Medium.otf"),
+            (700, "Graphik_Arabic_Bold.otf")
+        ):
+            path = Path("fonts", file_name).resolve()
+
+            if path.exists():
+                font_css += (
+                    "@font-face {font-family: 'Graphik Arabic';"
+                    f"font-weight: {weight}; src: url('{path.as_uri()}');}}"
+                )
+            else:
+                logging.warning("Font file missing: %s", path)
+
+        is_paper = item["type"] == "paper"
+        description = item.get("description", "")
+
+        if not is_paper:
+            description = shorten(description, 400)
+
+        title = html.escape(translate_to_persian(item["title"]))
+        body = html.escape(translate_long(description))
+        heading = "چکیده" if is_paper else "خلاصه‌ی خبر"
+        authors = html.escape(item.get("authors", ""))
+
+        logo = ""
+
+        if os.path.exists(LOGO_FILE):
+            with open(LOGO_FILE, "rb") as file:
+                data = base64.b64encode(file.read()).decode()
+            logo = f'<img src="data:image/png;base64,{data}">'
+
+        page = f"""<html dir="rtl" lang="fa"><meta charset="utf-8"><style>
+{font_css}
+@page {{
+  size: A4; margin: 0;
+  background:
+    radial-gradient(circle at 95% 5%, #8b6fe0 0%, rgba(139,111,224,0) 40%),
+    radial-gradient(circle at 5% 95%, #6b3fb5 0%, rgba(107,63,181,0) 40%),
+    #0c1033;
+}}
+.footer {{ position: fixed; bottom: 0.6cm; left: 0; right: 0;
+           text-align: center; font-size: 9pt; color: #b9bbdd; }}
+.sheet {{ padding: 1.5cm; box-decoration-break: clone; }}
+body {{ font-family: 'Graphik Arabic', 'Noto Naskh Arabic', sans-serif; line-height: 2;
+        text-align: right; color: #f2f3ff; margin: 0; }}
+.glass {{ background: rgba(255,255,255,0.09);
+          border: 1px solid rgba(255,255,255,0.25);
+          border-radius: 14px; padding: 14px 20px; margin-bottom: 14px; }}
+.brand img {{ height: 38px; vertical-align: middle; margin-left: 12px; }}
+.brand {{ font-size: 14pt; }}
+h1, h2 {{ font-weight: 700; }}
+.brand {{ font-weight: 500; }}
+h1 {{ font-size: 22pt; line-height: 1.7; margin: 22px 6px; }}
+h2 {{ font-size: 13pt; margin: 0 0 6px; color: #c9b8ff; }}
+.cards {{ display: flex; gap: 10px; }}
+.cards .glass {{ flex: 1; font-size: 10pt; }}
+.small {{ font-size: 9pt; color: #b9bbdd; overflow-wrap: anywhere; }}
+a {{ color: #c9b8ff; }}
+</style>
+<div class="footer">{PDF_FOOTER_TEXT}</div>
+<div class="sheet">
+<div class="glass brand">{logo}{PDF_BRAND_TEXT}</div>
+<h1>{title}</h1>
+<div class="cards">
+<div class="glass"><h2>منبع</h2><bdi>{html.escape(item["source"])}</bdi></div>
+<div class="glass"><h2>تاریخ</h2><bdi>{html.escape(str(item.get("date", "")) or "—")}</bdi></div>
+<div class="glass"><h2>حوزه</h2>{html.escape(item["category"])}</div>
+</div>
+{f'<div class="glass"><h2>{heading}</h2>{body}</div>' if body else ""}
+{f'<div class="glass"><h2>نویسندگان</h2><bdi>{authors}</bdi></div>' if authors else ""}
+<div class="glass small"><a href="{html.escape(item["url"], quote=True)}">مشاهده‌ی متن اصلی</a><br>
+<bdi>{html.escape(item["url"])}</bdi><br>ترجمه‌ی ماشینی</div>
+</div>"""
+
+        return HTML(string=page).write_pdf(
+            font_config=FontConfiguration()
+        )
+
+    except Exception as error:
+        logging.warning("PDF creation failed: %s", error)
+        return None
 
 
 def attach_pdf(item, message_id):
-    global PDFS_SENT
-
-    if PDFS_SENT >= MAX_PDFS_PER_RUN:
-        return
-
     pdf = None
 
     if is_permitted(item["url"]):
         pdf = make_page_pdf(item)
 
-    if not pdf and pdf_link(item) and (
-        is_permitted(item["url"]) or can_attach_pdf(item)
-    ):
-        pdf = download_pdf(pdf_link(item))
+    if not pdf:
+        pdf = make_summary_pdf(item)
 
     if not pdf:
         return
@@ -1910,7 +1989,6 @@ def attach_pdf(item, message_id):
     name = re.sub(r"[^A-Za-z0-9]+", "_", item["title"]).strip("_")[:60]
 
     try:
-        PDFS_SENT += 1
         telegram_request(
             "sendDocument",
             data={
@@ -2199,14 +2277,6 @@ def main():
 
     selected = limit_items(all_items)
 
-    # Last resort: repeat old posts, the longest-ago published first
-    order = {item_id: n for n, item_id in enumerate(published)}
-    repeats = sorted(
-        (i for i in everything if i["id"] in published),
-        key=lambda i: order[i["id"]]
-    )
-    selected += repeats[:30]
-
     logging.info(
         "Selected for publishing: %s",
         len(selected)
@@ -2222,6 +2292,7 @@ def main():
             if publish_item(item):
                 published.pop(item["id"], None)
                 published[item["id"]] = None
+                published[title_id(item["title"])] = None
                 successful += 1
 
             time.sleep(3)
