@@ -59,11 +59,11 @@ MAX_HISTORY_ITEMS = 10000
 # PUBLICATION LIMITS
 # =====================================================
 
-MAX_POSTS_PER_RUN = 7
+MAX_POSTS_PER_RUN = 6
 
-MAX_UNIVERSITY_PER_RUN = 5
+MAX_UNIVERSITY_PER_RUN = 2
 
-MAX_NEWS_PER_RUN = 0
+MAX_NEWS_PER_RUN = 2
 
 MAX_PAPERS_PER_RUN = 2
 
@@ -2508,42 +2508,68 @@ def remove_duplicates(items, published):
 # =====================================================
 
 def importance(item):
+    """Heuristic editorial ranking: relevance + freshness + source quality."""
+    title = clean_text(item.get("title", "")).lower()
+    description = clean_text(item.get("description", "")).lower()
+    text = title + " " + description
 
-    important = [
-        "breakthrough",
-        "first",
-        "researchers",
-        "study",
-        "chip",
-        "semiconductor",
-        "quantum",
-        "robot",
-        "artificial intelligence",
-        "battery",
-        "antenna",
-        "circuit",
-        "algorithm"
-    ]
-
-    fluff = [
-        "appointed",
-        "ceremony",
-        "obituary",
-        "donation",
-        "alumni",
-        "athletics"
-    ]
-
-    text = (
-        item.get("title", "")
-        + " "
-        + item.get("description", "")
-    ).lower()
-
-    return (
-        sum(word in text for word in important)
-        - 3 * sum(word in text for word in fluff)
+    high_value = (
+        "breakthrough", "novel", "new method", "new approach",
+        "first demonstration", "record efficiency", "state-of-the-art",
+        "artificial intelligence", "machine learning", "deep learning",
+        "quantum", "semiconductor", "microchip", "robotics", "robot",
+        "battery", "fusion", "photonics", "wireless", "antenna",
+        "circuit", "algorithm", "computer architecture", "neural network",
+        "large language model", "autonomous", "medical imaging"
     )
+    low_value = (
+        "appointed", "ceremony", "obituary", "donation", "alumni",
+        "athletics", "award ceremony", "campus event", "open day"
+    )
+
+    # Put greater weight on the headline than on incidental mentions.
+    score = 3 * sum(term in title for term in high_value)
+    score += sum(term in description for term in high_value)
+    score -= 4 * sum(term in title for term in low_value)
+    score -= 2 * sum(term in description for term in low_value)
+
+    # Prefer recent items. Unknown dates receive no freshness bonus.
+    try:
+        raw_date = str(item.get("date", ""))[:10]
+        published_at = datetime.strptime(raw_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        age_days = max(0, (datetime.now(timezone.utc) - published_at).days)
+        if age_days <= 1:
+            score += 8
+        elif age_days <= 3:
+            score += 6
+        elif age_days <= 7:
+            score += 4
+        elif age_days <= 14:
+            score += 2
+        elif age_days > 45:
+            score -= 5
+    except (TypeError, ValueError):
+        pass
+
+    # Prefer established scientific and university publishers when otherwise comparable.
+    source = str(item.get("source", "")).lower()
+    trusted_sources = (
+        "mit", "harvard", "stanford", "caltech", "princeton",
+        "berkeley", "oxford", "cambridge", "eth zurich", "ieee",
+        "nasa", "nature", "science", "cell", "arxiv", "openalex",
+        "pubmed", "europe pmc", "springer", "elsevier"
+    )
+    if any(name in source for name in trusted_sources):
+        score += 3
+
+    # Papers with a substantive abstract are more useful for full-paper processing.
+    if item.get("type") == "paper":
+        if len(description) >= 500:
+            score += 3
+        elif len(description) < 120:
+            score -= 3
+
+    return score
 
 
 # =====================================================
