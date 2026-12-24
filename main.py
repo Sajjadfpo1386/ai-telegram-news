@@ -39,10 +39,10 @@ CONTACT_EMAIL = os.getenv(
 
 PUBLISHED_FILE = "published.json"
 
-MAX_POSTS_PER_RUN = 8
+MAX_POSTS_PER_RUN = 6
 MAX_UNIVERSITY_PER_RUN = 5
-MAX_NEWS_PER_RUN = 1
-MAX_PAPERS_PER_RUN = 2
+MAX_NEWS_PER_RUN = 0
+MAX_PAPERS_PER_RUN = 1
 UNIVERSITY_MAX_AGE_DAYS = 14
 UNIVERSITY_CATEGORY = "دانشگاه و پژوهش"
 MAX_NEWS_PER_CATEGORY = 2
@@ -1589,6 +1589,30 @@ def remove_duplicates(items, published):
 # SELECT POSTS
 # =====================================================
 
+# Audience: electrical and computer engineering students
+IMPORTANT_WORDS = [
+    "breakthrough", "first", "researchers", "study", "engineer", "chip",
+    "semiconductor", "quantum", "robot", "artificial intelligence",
+    "battery", "antenna", "circuit", "algorithm", "scholarship"
+]
+FLUFF_WORDS = [
+    "appointed", "appoints", "award", "honor", "ceremony", "obituary",
+    "remembering", "donation", "gift", "alumni", "athletics", "dean"
+]
+
+
+def importance(item):
+    text = f"{item.get('title', '')} {item.get('description', '')}".lower()
+
+    def has(word):
+        return re.search(rf"\b{word}", text) is not None
+
+    return (
+        sum(has(word) for word in IMPORTANT_WORDS)
+        - 3 * sum(has(word) for word in FLUFF_WORDS)
+    )
+
+
 def limit_items(items):
     """Select university news first (one per university), then other news and papers."""
     selected = []
@@ -1636,7 +1660,8 @@ def limit_items(items):
             category_counts[item_type][category] += 1
             taken += 1
 
-    items = sorted(items, key=can_attach_pdf, reverse=True)
+    # Most relevant first; newest first among equal scores
+    items = sorted(items, key=importance, reverse=True)
 
     take_universities(MAX_UNIVERSITY_PER_RUN)
     take("news", MAX_NEWS_PER_RUN)
@@ -1820,7 +1845,16 @@ def download_pdf(url):
         return None
 
 
+PDFS_SENT = 0
+MAX_PDFS_PER_RUN = 1
+
+
 def attach_pdf(item, message_id):
+    global PDFS_SENT
+
+    if PDFS_SENT >= MAX_PDFS_PER_RUN:
+        return
+
     pdf = None
 
     if is_permitted(item["url"]):
@@ -1844,6 +1878,7 @@ def attach_pdf(item, message_id):
     name = re.sub(r"[^A-Za-z0-9]+", "_", item["title"]).strip("_")[:60]
 
     try:
+        PDFS_SENT += 1
         telegram_request(
             "sendDocument",
             data={
@@ -2141,4 +2176,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
