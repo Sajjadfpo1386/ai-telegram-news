@@ -1506,5 +1506,18 @@
     "title": "Many languages, one common neural code",
     "date": "2026-12-24T12:51:47.330537+00:00",
     "status": "title_deduplication"
+  },
+  "c842cebd4bd1f2ab5a8ae4e2a9806d80d51a2de4b1da52a005f8092229b97a88": {
+    "title": "AI helps researchers investigate how thousands of medical studies share code",
+    "source": "MIT",
+    "url": "https://news.mit.edu/2026/ai-helps-researchers-investigate-how-medical-studies-share-code-1119",
+    "date": "2026-12-24T13:19:07.978055+00:00",
+    "version": "9.0",
+    "status": "published"
+  },
+  "64039dfd14c81b12f4f15eae84ff09ada716a794193e90a3ac3896c50cd5e40e": {
+    "title": "AI helps researchers investigate how thousands of medical studies share code",
+    "date": "2026-12-24T13:19:07.978055+00:00",
+    "status": "title_deduplication"
   }
 }
