@@ -56,34 +56,7 @@ MAX_TRANSLATE_CHARS = 30000
 
 # Sites that gave you permission to republish their full articles.
 # Example: ["news.mit.edu", "caltech.edu"]
-PERMITTED_DOMAINS = ["news.mit.edu" ,
-"ox.ac.uk" ,
- "news.harvard.edu" ,
-"news.stanford.edu" ,
-"cam.ac.uk",
-"caltech.edu",
-"imperial.ac.uk",
-"ethz.ch",
-"princeton.edu",
-"news.berkeley.edu",
-"tsinghua.edu.cn" ,
-"news.nus.edu.sg",
-"spectrum.ieee.org"
-"sciencedaily.com"
-"techxplore.com"
-"nasa.gov"   , 
-"arxiv.org",
-"openalex.org",
-"crossref.org",
-"pubmed.ncbi.nlm.nih.gov",
-"europepmc.org",
-"doaj.org",
-"semanticscholar.org",
-"core.ac.uk",
-"ieeexplore.ieee.org",
-"springer.com",
-"scopus.com"                
-                  ]
+PERMITTED_DOMAINS = ["nasa.gov"]
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -2168,7 +2141,12 @@ def build_pdf(item):
     item = open_arxiv_version(item)
 
     if is_permitted(item["url"]) or can_attach_pdf(item):
-        pdf = make_layout_pdf(item) or make_page_pdf(item)
+        # Whole-page printing only suits arXiv papers (keeps formulas).
+        # News pages get the clean channel design: article and images only.
+        if item.get("source") == "arXiv":
+            pdf = make_layout_pdf(item)
+        else:
+            pdf = make_page_pdf(item)
 
     if not pdf:
         pdf = make_summary_pdf(item)
