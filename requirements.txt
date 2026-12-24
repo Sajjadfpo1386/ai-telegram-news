@@ -1,9 +1,7 @@
-requests
-feedparser
-beautifulsoup4
-Pillow
-lxml
-
-readability-lxml
-weasyprint>=68
-playwright
+requests>=2.31.0
+feedparser>=6.0.11
+beautifulsoup4>=4.12.0
+Pillow>=10.0.0
+reportlab>=4.0.0
+arabic-reshaper>=3.0.0
+python-bidi>=0.4.2
