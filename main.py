@@ -3,6 +3,7 @@ import re
 import json
 import time
 import html
+from urllib.parse import urlparse
 import hashlib
 import logging
 from datetime import datetime, timezone
@@ -50,6 +51,10 @@ MAX_PAPERS_PER_CATEGORY = 2
 REQUEST_TIMEOUT = 25
 MAX_IMAGE_SIZE = 8 * 1024 * 1024
 MAX_PDF_SIZE = 45 * 1024 * 1024
+
+# Sites that gave you permission to republish their full articles.
+# Example: ["news.mit.edu", "caltech.edu"]
+PERMITTED_DOMAINS = []
 
 # Only these licenses allow re-uploading the file to the channel
 REDISTRIBUTABLE_LICENSES = {"cc-by", "cc-by-sa", "cc0", "public-domain"}
@@ -1665,6 +1670,66 @@ def can_attach_pdf(item):
     )
 
 
+def is_permitted(url):
+    host = (urlparse(url).hostname or "").lower()
+
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in PERMITTED_DOMAINS
+    )
+
+
+def make_page_pdf(item):
+    """Build a PDF (text, images, charts) from a permitted article page."""
+    try:
+        from readability import Document
+        from weasyprint import HTML
+        from weasyprint.urls import URLFetcher
+
+        response = safe_get(item["url"])
+
+        if not response or not is_permitted(response.url):
+            return None
+
+        article = BeautifulSoup(
+            Document(response.text).summary(html_partial=True),
+            "html.parser"
+        )
+
+        # Lazy-loaded images keep the real address in data-src
+        for image in article.find_all("img"):
+            if image.get("data-src"):
+                image["src"] = image["data-src"]
+                image.attrs.pop("srcset", None)
+
+        page = (
+            "<meta charset='utf-8'><style>"
+            "@page{size:A4;margin:2cm}"
+            "body{font-family:serif;line-height:1.5}"
+            "img,svg,table{max-width:100%;height:auto}"
+            "</style>"
+            f"<h1>{html.escape(item['title'])}</h1>"
+            f"<p>{html.escape(item['source'])} — "
+            f"{html.escape(item['url'])}</p>"
+            f"{article}"
+        )
+
+        pdf = HTML(
+            string=page,
+            base_url=response.url,
+            url_fetcher=URLFetcher(
+                timeout=20,
+                allowed_protocols=["http", "https", "data"]
+            )
+        ).write_pdf()
+
+        return pdf if len(pdf) <= MAX_PDF_SIZE else None
+
+    except Exception as error:
+        logging.warning("PDF creation failed: %s", error)
+        return None
+
+
 def download_pdf(url):
     try:
         response = SESSION.get(url, timeout=60, stream=True)
@@ -1690,10 +1755,14 @@ def download_pdf(url):
 
 
 def attach_pdf(item, message_id):
-    if not can_attach_pdf(item):
-        return
+    permitted = is_permitted(item["url"])
+    pdf = None
 
-    pdf = download_pdf(item["pdf_url"])
+    if pdf_link(item) and (permitted or can_attach_pdf(item)):
+        pdf = download_pdf(pdf_link(item))
+
+    if not pdf and permitted:
+        pdf = make_page_pdf(item)
 
     if not pdf:
         return
@@ -1701,7 +1770,7 @@ def attach_pdf(item, message_id):
     caption = (
         f"📄 {shorten(item['title'], 300)}\n"
         f"👥 {shorten(item.get('authors', ''), 200)}\n"
-        f"⚖️ {item['license'].upper()}\n"
+        f"⚖️ {(item.get('license') or item.get('source', '')).upper()}\n"
         f"{item['url']}"
     )
 
@@ -2005,4 +2074,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
