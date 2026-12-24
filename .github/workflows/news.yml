@@ -1,9 +1,8 @@
-
 name: Jonob Science and News Bot
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +26,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install Persian font
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-core
+
       - name: Install requirements
         run: pip install -r requirements.txt
 
@@ -46,4 +48,3 @@ jobs:
           git add published.json
           git diff --cached --quiet || git commit -m "Update published posts"
           git push
-
