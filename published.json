@@ -1480,5 +1480,18 @@
     "title": "Harvard-led team receives $12 million in federal funds to advance quantum computing with AI",
     "date": "2026-12-24T12:18:47.120544+00:00",
     "status": "title_deduplication"
+  },
+  "8d9145221ffc47cf2740586e6b54bee8102956f14dee86592b0a2bc54744d6bb": {
+    "title": "A new model helps AI and humans team up effectively",
+    "source": "MIT",
+    "url": "https://news.mit.edu/2026/new-model-helps-ai-and-humans-team-up-effectively-1130",
+    "date": "2026-12-24T12:37:56.029646+00:00",
+    "version": "9.0",
+    "status": "published"
+  },
+  "988b862489c64cd3f6b5e8c90155392ac3cfc1f70117a99ad9c19c7dcd36808b": {
+    "title": "A new model helps AI and humans team up effectively",
+    "date": "2026-12-24T12:37:56.029646+00:00",
+    "status": "title_deduplication"
   }
 }
