@@ -1519,5 +1519,18 @@
     "title": "AI helps researchers investigate how thousands of medical studies share code",
     "date": "2026-12-24T13:19:07.978055+00:00",
     "status": "title_deduplication"
+  },
+  "b58476e92623606ea8836fcd8b4bf99b4ac4d439e39e7abee9a72994240d2eaf": {
+    "title": "MAGNIFICA HUMANITAS AND THE DIGITAL REVOLUTION: TOWARD GLOBAL GOVERNANCE OF AI AND LETHAL AUTONOMOUS WEAPONS SYSTEMS (LAWS)",
+    "source": "OpenAlex",
+    "url": "https://doi.org/10.5281/zenodo.24464137",
+    "date": "2026-12-27T03:38:52.839591+00:00",
+    "version": "9.1",
+    "status": "published"
+  },
+  "fba50fb28b3e919a62d903ca5b4b7c7cfa4bad2c23685066d6c19cab064b4035": {
+    "title": "MAGNIFICA HUMANITAS AND THE DIGITAL REVOLUTION: TOWARD GLOBAL GOVERNANCE OF AI AND LETHAL AUTONOMOUS WEAPONS SYSTEMS (LAWS)",
+    "date": "2026-12-27T03:38:52.839591+00:00",
+    "status": "title_deduplication"
   }
 }
