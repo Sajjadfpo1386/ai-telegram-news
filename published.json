@@ -1532,5 +1532,18 @@
     "title": "MAGNIFICA HUMANITAS AND THE DIGITAL REVOLUTION: TOWARD GLOBAL GOVERNANCE OF AI AND LETHAL AUTONOMOUS WEAPONS SYSTEMS (LAWS)",
     "date": "2026-12-27T03:38:52.839591+00:00",
     "status": "title_deduplication"
+  },
+  "640ce6d647bc0db82fc6378bd01234014efb5ef97d8d53500231df4318bf3a48": {
+    "title": "AI Speeds Up Fab Investigations, but Engineers Still Determine the Root Cause",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/spotlight-ai-semiconductor-fab-investigations",
+    "date": "2026-12-30T13:50:11.354212+00:00",
+    "version": "9.1",
+    "status": "published"
+  },
+  "be93a8884423806f13ece44d4d2b8d86534b1d55222965511c596cb095c719b5": {
+    "title": "AI Speeds Up Fab Investigations, but Engineers Still Determine the Root Cause",
+    "date": "2026-12-30T13:50:11.354212+00:00",
+    "status": "title_deduplication"
   }
 }
