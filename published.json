@@ -1649,5 +1649,31 @@
     "title": "Here’s to a Year of Innovating Interestingly",
     "date": "2026-12-31T20:48:18.027215+00:00",
     "status": "title_deduplication"
+  },
+  "5b414dbcd1b9d1ba3121838db202eea1df7042efb098ea1e9d369bbfa7d9ef1a": {
+    "title": "Teen Mentors Open the Door to STEM Research",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/teen-mentors-stem-research",
+    "date": "2026-12-31T23:54:45.679787+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "0017137161c101fdb2808a93c6d0b503ce44e3bb505987c08fd430ab3c530b54": {
+    "title": "Teen Mentors Open the Door to STEM Research",
+    "date": "2026-12-31T23:54:45.679787+00:00",
+    "status": "title_deduplication"
+  },
+  "970c01381978cd51c271aa84bc2438a0df973dfe905b4653ea5177355e48abad": {
+    "title": "Power-Hungry Data Centers Welcome Analog Chips in 2027",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/analog-ai-chips",
+    "date": "2026-12-31T23:56:09.356109+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "36f52376c959807c84a8fa0272474ecf004837594e20f2f54ee07419d1f55398": {
+    "title": "Power-Hungry Data Centers Welcome Analog Chips in 2027",
+    "date": "2026-12-31T23:56:09.356109+00:00",
+    "status": "title_deduplication"
   }
 }
