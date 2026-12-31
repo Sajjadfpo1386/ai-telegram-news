@@ -757,115 +757,95 @@ def split_for_translation(text, size=TRANSLATION_CHUNK_SIZE):
     return chunks
 
 
+
 def translate_chunk(chunk):
-    if not chunk:
+    if not chunk or not chunk.strip():
         return ""
 
-    if re.search(r"[\u0600-\u06FF]", chunk):
+    chunk = str(chunk).strip()
+
+    # Skip only text that is predominantly Persian, not any chunk that
+    # happens to contain a Persian character.
+    persian_chars = len(re.findall(r"[\u0600-\u06FF]", chunk))
+    latin_chars = len(re.findall(r"[A-Za-z]", chunk))
+    if persian_chars >= 3 and persian_chars >= latin_chars:
         return chunk
 
     services = ("google", "mymemory")
+    last_error = None
 
     for service in services:
-
-        for attempt in range(TRANSLATION_RETRIES):
-
+        for attempt in range(max(1, int(TRANSLATION_RETRIES))):
             try:
-
                 if service == "google":
-
                     response = SESSION.get(
                         "https://translate.googleapis.com/translate_a/single",
                         params={
-                            "client": "gtx",
-                            "sl": "auto",
-                            "tl": "fa",
-                            "dt": "t",
-                            "q": chunk
+                            "client": "gtx", "sl": "auto", "tl": "fa",
+                            "dt": "t", "q": chunk
                         },
-                        timeout=25
+                        timeout=35
                     )
-
                     response.raise_for_status()
-
                     data = response.json()
-
                     translated = "".join(
-                        part[0]
-                        for part in data[0]
+                        part[0] for part in (data[0] or [])
                         if part and part[0]
                     ).strip()
-
                 else:
-
                     response = SESSION.get(
                         "https://api.mymemory.translated.net/get",
-                        params={
-                            "q": chunk,
-                            "langpair": "en|fa"
-                        },
-                        timeout=25
+                        params={"q": chunk, "langpair": "en|fa"},
+                        timeout=35
                     )
-
                     response.raise_for_status()
-
                     data = response.json()
-
                     translated = html.unescape(
-                        data.get(
-                            "responseData",
-                            {}
-                        ).get(
-                            "translatedText",
-                            ""
-                        )
+                        data.get("responseData", {}).get("translatedText", "")
                     ).strip()
-
-                    if "MYMEMORY WARNING" in translated:
+                    if "MYMEMORY WARNING" in translated.upper():
                         translated = ""
 
-                if translated and len(translated) >= max(
-                    2,
-                    int(len(chunk) * 0.15)
-                ):
+                if translated and len(translated) >= max(2, int(len(chunk) * 0.12)):
                     return translated
 
-            except Exception as exc:
+                raise RuntimeError(f"{service} returned empty/short translation")
 
+            except Exception as exc:
+                last_error = exc
                 logger.warning(
                     "%s translation attempt %d failed: %s",
-                    service,
-                    attempt + 1,
-                    exc
+                    service, attempt + 1, exc
                 )
+                if attempt + 1 < max(1, int(TRANSLATION_RETRIES)):
+                    time.sleep(min(15, 2 ** attempt))
 
-                time.sleep(2)
+    raise RuntimeError(f"All translation services failed: {last_error}")
 
-    return ""
 
 
 def translate_long(text):
+    text = str(text or "")
     chunks = split_for_translation(text)
 
     if not chunks:
         return ""
 
     translated = []
-
     for index, chunk in enumerate(chunks, 1):
-
         result = translate_chunk(chunk)
-
-        if not result:
+        if not result or not result.strip():
             raise RuntimeError(
                 f"Translation failed at chunk {index}/{len(chunks)}"
             )
-
-        translated.append(result)
-
+        translated.append(result.strip())
         time.sleep(TRANSLATION_DELAY)
 
-    return "\n".join(translated)
+    result = "\n".join(translated).strip()
+    if not result:
+        raise RuntimeError("Translation result is empty")
+
+    return result
 
 
 def translate_to_persian(text):
@@ -2704,26 +2684,69 @@ def limit_items(items):
 # ARTICLE EXTRACTION
 # =====================================================
 
-def choose_article_root(soup):
 
+def choose_article_root(soup):
+    """
+    Select the most likely article container instead of blindly taking
+    the first <article> element. This avoids short teaser/header containers.
+    """
     selectors = (
-        "article",
-        "main",
         '[itemprop="articleBody"]',
-        ".article-body",
-        ".article-content"
+        '.article-body',
+        '.article-content',
+        '.article__body',
+        '.post-content',
+        '.entry-content',
+        '.story-body',
+        '.article__content',
+        'main article',
+        'article',
+        'main',
     )
 
+    candidates = []
+    seen_nodes = set()
+
     for selector in selectors:
+        for node in soup.select(selector):
+            marker = id(node)
+            if marker in seen_nodes:
+                continue
+            seen_nodes.add(marker)
 
-        node = soup.select_one(selector)
+            text = node.get_text(" ", strip=True)
+            paragraphs = node.find_all("p")
+            headings = node.find_all(["h1", "h2", "h3", "h4"])
+            if len(text) < 400 or len(paragraphs) < 2:
+                continue
 
-        if node and len(
-            node.get_text(" ", strip=True)
-        ) > 500:
-            return node
+            link_chars = sum(
+                len(a.get_text(" ", strip=True))
+                for a in node.find_all("a")
+            )
+            # Prefer substantial prose and paragraph-rich containers;
+            # penalize navigation/link-heavy wrappers.
+            score = (
+                len(text)
+                + len(paragraphs) * 120
+                + len(headings) * 35
+                - link_chars * 0.85
+            )
+            candidates.append((score, node, len(text), len(paragraphs)))
 
-    return soup.body or soup
+    if not candidates:
+        fallback = soup.body or soup
+        logger.warning("No strong article container found; using body fallback")
+        return fallback
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    score, node, chars, paragraph_count = candidates[0]
+
+    logger.info(
+        "Selected article root: chars=%d paragraphs=%d score=%.1f",
+        chars, paragraph_count, score
+    )
+    return node
 
 
 def extract_tables(root):
@@ -2773,35 +2796,33 @@ def extract_tables(root):
     return tables
 
 
+
 def extract_article_blocks(root):
-
+    """
+    Extract headings, paragraphs, quotations and list items in document order.
+    Do not discard short but meaningful headings or list entries.
+    """
     blocks = []
+    seen = set()
+    allowed = ["h1", "h2", "h3", "h4", "p", "blockquote", "li"]
 
-    allowed = {
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "p",
-        "blockquote",
-        "li"
-    }
-
-    for node in root.find_all(list(allowed)):
-
-        if node.find(list(allowed)):
+    for node in root.find_all(allowed):
+        # Avoid duplicate parent text when nested block elements exist.
+        if node.find(allowed):
             continue
 
-        text = clean_text(
-            node.get_text(" ", strip=True)
-        )
-
-        if len(text) < 25:
+        text = clean_text(node.get_text(" ", strip=True))
+        if not text or len(text) < 12:
             continue
 
-        if text not in blocks:
-            blocks.append(text)
+        fingerprint = re.sub(r"\s+", " ", text).strip().casefold()
+        if fingerprint in seen:
+            continue
 
+        seen.add(fingerprint)
+        blocks.append(text)
+
+    logger.info("Extracted article text blocks: %d", len(blocks))
     return blocks
 
 
@@ -2828,110 +2849,68 @@ def calculate_article_size(blocks, tables):
     return total
 
 
+
 def extract_full_article(item):
-
-    response = safe_get(
-        item.get("url", "")
-    )
-
+    response = safe_get(item.get("url", ""))
     if not response:
-        return None
+        raise RuntimeError("Article download failed")
 
-    soup = BeautifulSoup(
-        response.text,
-        "html.parser"
-    )
-
-    # مجوز باید بر اساس صفحه نهایی و دامنه واقعی بررسی شود.
-
+    soup = BeautifulSoup(response.text, "html.parser")
     item["final_url"] = response.url
 
     if not article_is_republishable(item, soup):
-        logger.info(
-            "No republication permission: %s",
-            response.url
-        )
+        logger.warning("Republication permission unavailable: %s", response.url)
         return None
 
+    # Remove non-editorial areas before scoring candidate containers.
     for node in soup.find_all([
-        "script",
-        "style",
-        "noscript",
-        "iframe",
-        "form",
-        "nav",
-        "footer",
-        "header",
-        "button"
+        "script", "style", "noscript", "iframe", "form",
+        "nav", "footer", "header", "button", "aside"
     ]):
         node.decompose()
 
     root = choose_article_root(soup)
 
-    tables = (
-        extract_tables(root)
-        if PRESERVE_TABLES
-        else []
-    )
-
+    tables = extract_tables(root) if PRESERVE_TABLES else []
     blocks = extract_article_blocks(root)
 
     if PRESERVE_CAPTIONS:
-
         for figure in root.find_all("figure"):
-
             caption = figure.find("figcaption")
-
             if caption:
+                caption_text = clean_text(caption.get_text(" ", strip=True))
+                if caption_text and len(caption_text) >= 5:
+                    value = "زیرنویس شکل: " + caption_text
+                    if value not in blocks:
+                        blocks.append(value)
 
-                text = clean_text(
-                    caption.get_text(" ", strip=True)
-                )
-
-                if len(text) >= 5 and text not in blocks:
-
-                    blocks.append(
-                        "زیرنویس شکل: " + text
-                    )
-
-    images = extract_images_from_article(
-        root,
-        response.url
-    )
-
-    total_chars = calculate_article_size(
-        blocks,
-        tables
-    )
+    images = extract_images_from_article(root, response.url)
+    total_chars = calculate_article_size(blocks, tables)
 
     if not blocks:
-        logger.warning(
-            "Article contains no readable text: %s",
-            response.url
-        )
-        return None
+        raise RuntimeError("No readable article text was extracted")
 
     if total_chars > MAX_TRANSLATE_CHARS:
-
-        logger.warning(
-            "Article exceeds translation limit: %d",
-            total_chars
+        raise ValueError(
+            f"Article has {total_chars} characters; configured limit is "
+            f"{MAX_TRANSLATE_CHARS}. No partial article will be published."
         )
 
-        return None
+    logger.info(
+        "EXTRACTION REPORT | chars=%d | blocks=%d | tables=%d | images=%d",
+        total_chars, len(blocks), len(tables), len(images)
+    )
 
     return {
         "blocks": blocks,
         "tables": tables,
         "images": images,
         "license": item.get("license", ""),
-        "final_url": response.url
+        "final_url": response.url,
+        "original_characters": total_chars,
+        "original_blocks": len(blocks),
     }
 
-
-# =====================================================
-# ARXIV FULL TEXT
-# =====================================================
 
 def extract_arxiv_full_text(item):
 
@@ -3038,73 +3017,64 @@ def extract_arxiv_full_text(item):
 # TRANSLATE ARTICLE
 # =====================================================
 
+
 def translate_article_content(article):
-
     blocks = article.get("blocks", [])
-
     tables = article.get("tables", [])
 
-    total = calculate_article_size(
-        blocks,
-        tables
-    )
+    if not blocks:
+        raise RuntimeError("Article has no extracted text blocks")
 
+    total = calculate_article_size(blocks, tables)
     if total > MAX_TRANSLATE_CHARS:
         raise ValueError(
-            "Article exceeds MAX_TRANSLATE_CHARS"
+            f"Article has {total} characters; limit is {MAX_TRANSLATE_CHARS}"
         )
 
     translated_blocks = []
-
     for index, block in enumerate(blocks, 1):
+        logger.info("TRANSLATING BLOCK %d/%d (%d chars)", index, len(blocks), len(block))
+        translated = translate_long(block)
+        if not translated.strip():
+            raise RuntimeError(f"Empty translation for block {index}")
+        translated_blocks.append(translated)
 
-        logger.info(
-            "Translating block %d/%d",
-            index,
-            len(blocks)
-        )
-
-        translated_blocks.append(
-            translate_long(block)
-        )
+    if len(translated_blocks) != len(blocks):
+        raise RuntimeError("Translated paragraph count does not match extracted count")
 
     translated_tables = []
-
-    for table in tables:
-
-        caption = (
-            translate_long(table["caption"])
-            if table.get("caption")
-            else ""
-        )
-
+    for table_index, table in enumerate(tables, 1):
+        logger.info("TRANSLATING TABLE %d/%d", table_index, len(tables))
+        caption = translate_long(table.get("caption", "")) if table.get("caption") else ""
         rows = []
-
-        for row in table["rows"]:
-
+        for row_index, row in enumerate(table.get("rows", []), 1):
             translated_row = []
-
-            for cell in row:
-
-                translated_row.append(
-                    translate_long(cell)
-                    if cell
-                    else ""
-                )
-
+            for cell_index, cell in enumerate(row, 1):
+                translated_cell = translate_long(cell) if cell else ""
+                if cell and not translated_cell.strip():
+                    raise RuntimeError(
+                        f"Empty table translation at table {table_index}, "
+                        f"row {row_index}, cell {cell_index}"
+                    )
+                translated_row.append(translated_cell)
             rows.append(translated_row)
+        translated_tables.append({"caption": caption, "rows": rows})
 
-        translated_tables.append({
-            "caption": caption,
-            "rows": rows
-        })
+    if len(translated_tables) != len(tables):
+        raise RuntimeError("Translated table count does not match extracted count")
+
+    original_chars = sum(len(x) for x in blocks)
+    translated_chars = sum(len(x) for x in translated_blocks)
+
+    logger.info(
+        "TRANSLATION REPORT | blocks=%d/%d | tables=%d/%d | original_chars=%d | translated_chars=%d",
+        len(translated_blocks), len(blocks),
+        len(translated_tables), len(tables),
+        original_chars, translated_chars
+    )
 
     return translated_blocks, translated_tables
 
-
-# =====================================================
-# TELEGRAM TEXT SPLITTING
-# =====================================================
 
 def split_telegram_text(
     text,
@@ -3503,9 +3473,10 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
             image_errors.append(f"{image_url} ({exc})")
 
     if image_errors:
-        raise RuntimeError(
-            "Some article images could not be embedded; refusing incomplete PDF: "
-            + "; ".join(image_errors[:5])
+        logger.warning(
+            "PDF created with %d unavailable images (text/tables retained): %s",
+            len(image_errors),
+            "; ".join(image_errors[:5])
         )
 
     story.append(Spacer(1, 12))
