@@ -23,10 +23,10 @@ from PIL import Image
 
 # =====================================================
 # SOUTH SCIENCE TELEGRAM BOT
-# VERSION 10.3
+# VERSION 11.0
 # =====================================================
 
-VERSION = "10.4"
+VERSION = "11.0"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
@@ -108,7 +108,9 @@ PDF_OUTPUT_DIR = os.getenv("PDF_OUTPUT_DIR", "published_pdfs")
 PDF_MAX_SIZE = int(os.getenv("PDF_MAX_SIZE", str(45 * 1024 * 1024)))
 PDF_FONT_REGULAR = os.getenv("PDF_FONT_REGULAR", "")
 PDF_FONT_BOLD = os.getenv("PDF_FONT_BOLD", "")
+PDF_PREFERRED_FONT = "Vazirmatn"
 PDF_PAGE_SIZE = "A4"
+PDF_REQUIRE_ALL_IMAGES = os.getenv("PDF_REQUIRE_ALL_IMAGES", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # =====================================================
@@ -2864,65 +2866,61 @@ def choose_article_root(soup):
     return node
 
 
-def extract_tables(root):
-
-    tables = []
-
-    for table in root.find_all("table"):
-
-        rows = []
-
-        for tr in table.find_all("tr")[:MAX_TABLE_ROWS]:
-
-            cells = []
-
-            for cell in tr.find_all(
-                ["th", "td"],
-                recursive=False
-            )[:MAX_TABLE_COLS]:
-
-                value = clean_text(
-                    cell.get_text(" ", strip=True)
-                )
-
-                cells.append(value)
-
-            if cells:
-                rows.append(cells)
-
-        if not rows:
-            continue
-
-        caption_tag = table.find("caption")
-
-        caption = (
-            clean_text(
-                caption_tag.get_text(" ", strip=True)
-            )
-            if caption_tag
-            else ""
+def extract_semantic_node_text(node, include_images=True):
+    """Read text while retaining MathML/MathJax formula alternatives and image alt text."""
+    fragment = BeautifulSoup(str(node), "html.parser")
+    for math_node in fragment.find_all(["math", "mjx-container"]):
+        annotation = math_node.find("annotation")
+        formula = (
+            math_node.get("alttext")
+            or math_node.get("aria-label")
+            or (annotation.get_text(" ", strip=True) if annotation else "")
+            or math_node.get_text(" ", strip=True)
         )
+        math_node.replace_with(f" [فرمول: {formula}] " if formula else " [فرمول] ")
+    for image_node in fragment.find_all("img"):
+        alt = clean_text(image_node.get("alt", ""))
+        if include_images:
+            image_node.replace_with(f" [تصویر: {alt}] " if alt else " ")
+        else:
+            image_node.decompose()
+    return clean_text(fragment.get_text(" ", strip=True))
 
-        tables.append({
-            "caption": caption,
-            "rows": rows
-        })
 
+def extract_table_node(table):
+    rows = []
+    for tr in table.find_all("tr")[:MAX_TABLE_ROWS]:
+        cells = []
+        for cell in tr.find_all(["th", "td"], recursive=False)[:MAX_TABLE_COLS]:
+            cells.append(extract_semantic_node_text(cell))
+        if cells:
+            rows.append(cells)
+    if not rows:
+        return None
+    caption_tag = table.find("caption")
+    caption = clean_text(caption_tag.get_text(" ", strip=True)) if caption_tag else ""
+    return {"caption": caption, "rows": rows}
+
+
+def extract_tables(root):
+    tables = []
+    for table in root.find_all("table"):
+        if table.find_parent("table"):
+            continue
+        data = extract_table_node(table)
+        if data:
+            tables.append(data)
     return tables
 
 
-
 def extract_article_blocks(root, with_types=False):
-    """Extract article blocks in document order and optionally retain HTML block types."""
-    blocks = []
-    block_types = []
-    seen = set()
+    """Extract text blocks in DOM order; skip text nested inside figures/tables."""
+    blocks, block_types, seen = [], [], set()
     allowed = ["h1", "h2", "h3", "h4", "p", "blockquote", "li"]
-
     for node in root.find_all(allowed):
-        if node.find(allowed):
+        if node.find(allowed) or node.find_parent(["table", "figure"]):
             continue
-        text = clean_text(node.get_text(" ", strip=True))
+        text = extract_semantic_node_text(node, include_images=False)
         if not text or len(text) < 12:
             continue
         fingerprint = re.sub(r"\s+", " ", text).strip().casefold()
@@ -2931,9 +2929,112 @@ def extract_article_blocks(root, with_types=False):
         seen.add(fingerprint)
         blocks.append(text)
         block_types.append(node.name.lower())
-
     logger.info("Extracted article text blocks: %d", len(blocks))
     return (blocks, block_types) if with_types else blocks
+
+
+def extract_ordered_content(root, images, base_url=""):
+    """Build a single DOM-ordered stream of text, tables and figures for PDF layout."""
+    blocks, block_types, tables, order = [], [], [], []
+    image_by_url = {normalize_url(x.get("url", "")): i for i, x in enumerate(images)}
+    seen_text = set()
+    ordered_image_indexes = set()
+    allowed_text = ["h1", "h2", "h3", "h4", "p", "blockquote", "li"]
+
+    for node in root.find_all(["h1", "h2", "h3", "h4", "p", "blockquote", "li", "table", "figure"]):
+        if node.name == "table":
+            if node.find_parent("table") or node.find_parent("figure"):
+                continue
+            table_data = extract_table_node(node) if PRESERVE_TABLES else None
+            if table_data:
+                table_index = len(tables)
+                tables.append(table_data)
+                order.append({"type": "table", "index": table_index})
+            continue
+
+        if node.name == "figure":
+            if node.find_parent("figure"):
+                continue
+            figure_image_indexes = []
+            for img in node.find_all("img"):
+                src = (img.get("data-src") or img.get("data-lazy-src") or
+                       img.get("data-original") or img.get("src") or "")
+                normalized = normalize_url(urljoin(base_url, src))
+                # Match by normalized URL, with a second pass for absolute URLs already stored.
+                image_index = image_by_url.get(normalized)
+                if image_index is None:
+                    for candidate_url, candidate_index in image_by_url.items():
+                        if src and (candidate_url.endswith(src.split("?")[0]) or src.split("?")[0].endswith(candidate_url)):
+                            image_index = candidate_index
+                            break
+                if image_index is not None and image_index not in figure_image_indexes:
+                    figure_image_indexes.append(image_index)
+            caption_tag = node.find("figcaption")
+            caption = clean_text(caption_tag.get_text(" ", strip=True)) if caption_tag else ""
+            if figure_image_indexes:
+                for image_index in figure_image_indexes:
+                    caption_index = None
+                    if caption and PRESERVE_CAPTIONS:
+                        caption_index = len(blocks)
+                        blocks.append(caption)
+                        block_types.append("caption")
+                    order.append({"type": "image", "index": image_index, "caption_block": caption_index})
+                    ordered_image_indexes.add(image_index)
+            elif caption and PRESERVE_CAPTIONS:
+                caption_index = len(blocks)
+                blocks.append(caption)
+                block_types.append("caption")
+                order.append({"type": "block", "index": caption_index})
+            continue
+
+        if node.name not in allowed_text or node.find(allowed_text):
+            continue
+        if node.find_parent(["table", "figure"]):
+            continue
+        value = extract_semantic_node_text(node, include_images=False)
+        if not value or len(value) < 12:
+            continue
+        fingerprint = re.sub(r"\s+", " ", value).strip().casefold()
+        if fingerprint in seen_text:
+            continue
+        seen_text.add(fingerprint)
+        block_index = len(blocks)
+        blocks.append(value)
+        block_types.append(node.name.lower())
+        order.append({"type": "block", "index": block_index})
+
+        # Some publishers use inline images without wrapping them in <figure>.
+        for img in node.find_all("img"):
+            if img.find_parent("figure"):
+                continue
+            src = (img.get("data-src") or img.get("data-lazy-src") or
+                   img.get("data-original") or img.get("src") or "")
+            normalized = normalize_url(urljoin(base_url, src))
+            image_index = image_by_url.get(normalized)
+            if image_index is None or image_index in ordered_image_indexes:
+                continue
+            caption = clean_text(images[image_index].get("caption", ""))
+            caption_index = None
+            if caption and PRESERVE_CAPTIONS:
+                caption_index = len(blocks)
+                blocks.append(caption)
+                block_types.append("caption")
+            order.append({"type": "image", "index": image_index, "caption_block": caption_index})
+            ordered_image_indexes.add(image_index)
+
+    # Keep any extracted image that was not inside a semantic block as a final figure.
+    for image_index, image_item in enumerate(images):
+        if image_index in ordered_image_indexes:
+            continue
+        caption_index = None
+        caption = clean_text(image_item.get("caption", ""))
+        if caption and PRESERVE_CAPTIONS:
+            caption_index = len(blocks)
+            blocks.append(caption)
+            block_types.append("caption")
+        order.append({"type": "image", "index": image_index, "caption_block": caption_index})
+
+    return blocks, block_types, tables, order
 
 
 def calculate_article_size(blocks, tables):
@@ -2972,7 +3073,6 @@ def extract_full_article(item):
         logger.warning("Republication permission unavailable: %s", response.url)
         return None
 
-    # Remove non-editorial areas before scoring candidate containers.
     for node in soup.find_all([
         "script", "style", "noscript", "iframe", "form",
         "nav", "footer", "header", "button", "aside"
@@ -2980,27 +3080,12 @@ def extract_full_article(item):
         node.decompose()
 
     root = choose_article_root(soup)
-
-    tables = extract_tables(root) if PRESERVE_TABLES else []
-    blocks, block_types = extract_article_blocks(root, with_types=True)
-
-    if PRESERVE_CAPTIONS:
-        for figure in root.find_all("figure"):
-            caption = figure.find("figcaption")
-            if caption:
-                caption_text = clean_text(caption.get_text(" ", strip=True))
-                if caption_text and len(caption_text) >= 5:
-                    value = "زیرنویس شکل: " + caption_text
-                    if value not in blocks:
-                        blocks.append(value)
-                        block_types.append("caption")
-
     images = extract_images_from_article(root, response.url)
+    blocks, block_types, tables, content_order = extract_ordered_content(root, images, response.url)
     total_chars = calculate_article_size(blocks, tables)
 
     if not blocks:
         raise RuntimeError("No readable article text was extracted")
-
     if total_chars > MAX_TRANSLATE_CHARS:
         raise ValueError(
             f"Article has {total_chars} characters; configured limit is "
@@ -3008,15 +3093,15 @@ def extract_full_article(item):
         )
 
     logger.info(
-        "EXTRACTION REPORT | chars=%d | blocks=%d | tables=%d | images=%d",
-        total_chars, len(blocks), len(tables), len(images)
+        "EXTRACTION REPORT | chars=%d | blocks=%d | tables=%d | images=%d | ordered_elements=%d",
+        total_chars, len(blocks), len(tables), len(images), len(content_order)
     )
-
     return {
         "blocks": blocks,
         "block_types": block_types,
         "tables": tables,
         "images": images,
+        "content_order": content_order,
         "license": item.get("license", ""),
         "final_url": response.url,
         "original_characters": total_chars,
@@ -3025,109 +3110,65 @@ def extract_full_article(item):
 
 
 def extract_arxiv_full_text(item):
-
-    arxiv_id = extract_arxiv_id(
-        item.get("url", "")
-    )
-
+    arxiv_id = extract_arxiv_id(item.get("url", ""))
     if not arxiv_id:
         return None
-
-    if not domain_is_authorized(
-        "https://arxiv.org",
-        AUTHORIZED_TEXT_DOMAINS
-    ):
+    if not domain_is_authorized("https://arxiv.org", AUTHORIZED_TEXT_DOMAINS):
         return None
 
     license_name = fetch_arxiv_license(arxiv_id)
-
     if license_name in ALLOWED_LICENSES:
-
         item["license"] = license_name
-
-    elif domain_is_authorized(
-        "https://arxiv.org",
-        AUTHORIZED_TEXT_DOMAINS
-    ):
-
+    elif domain_is_authorized("https://arxiv.org", AUTHORIZED_TEXT_DOMAINS):
         item["license"] = "authorized_permission"
-
     else:
         return None
 
-    response = safe_get(
-        f"https://arxiv.org/html/{arxiv_id}"
-    )
-
+    response = safe_get(f"https://arxiv.org/html/{arxiv_id}")
     if not response:
         return None
-
-    soup = BeautifulSoup(
-        response.text,
-        "html.parser"
-    )
-
-    root = (
-        soup.find("article")
-        or soup.find("main")
-        or soup.body
-        or soup
-    )
-
-    tables = (
-        extract_tables(root)
-        if PRESERVE_TABLES
-        else []
-    )
-
-    blocks = extract_article_blocks(root)
-
-    if PRESERVE_CAPTIONS:
-
-        for figure in root.find_all("figure"):
-
-            caption = figure.find(
-                ["figcaption", "div"],
-                class_=re.compile("caption", re.I)
-            )
-
-            if caption:
-
-                text = clean_text(
-                    caption.get_text(" ", strip=True)
-                )
-
-                if text and text not in blocks:
-
-                    blocks.append(
-                        "زیرنویس شکل: " + text
-                    )
-
-    images = extract_images_from_article(
-        root,
-        response.url
-    )
-
-    total = calculate_article_size(
-        blocks,
-        tables
-    )
-
+    soup = BeautifulSoup(response.text, "html.parser")
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    images = extract_images_from_article(root, response.url)
+    blocks, block_types, tables, content_order = extract_ordered_content(root, images, response.url)
+    total = calculate_article_size(blocks, tables)
     if not blocks or total > MAX_TRANSLATE_CHARS:
         return None
-
     return {
         "blocks": blocks,
+        "block_types": block_types,
         "tables": tables,
         "images": images,
+        "content_order": content_order,
         "license": item.get("license", ""),
-        "final_url": response.url
+        "final_url": response.url,
+        "original_characters": total,
+        "original_blocks": len(blocks),
     }
 
 
 # =====================================================
 # TRANSLATE ARTICLE
 # =====================================================
+
+
+def validate_translated_block(original, translated, label):
+    original = str(original or "").strip()
+    translated = str(translated or "").strip()
+    if not translated:
+        raise RuntimeError(f"Empty translation: {label}")
+    if len(original) >= 100:
+        if len(translated) < max(20, int(len(original) * 0.16)):
+            raise RuntimeError(
+                f"Translation appears truncated: {label} "
+                f"(source={len(original)} chars, translated={len(translated)} chars)"
+            )
+        source_latin = len(re.findall(r"[A-Za-z]", original))
+        source_persian = len(re.findall(r"[\u0600-\u06FF]", original))
+        translated_persian = len(re.findall(r"[\u0600-\u06FF]", translated))
+        if source_latin > source_persian * 1.5 and translated_persian < 5:
+            raise RuntimeError(f"Translation remained untranslated: {label}")
+    return translated
 
 
 def translate_article_content(article):
@@ -3147,8 +3188,7 @@ def translate_article_content(article):
     for index, block in enumerate(blocks, 1):
         logger.info("TRANSLATING BLOCK %d/%d (%d chars)", index, len(blocks), len(block))
         translated = translate_long(block)
-        if not translated.strip():
-            raise RuntimeError(f"Empty translation for block {index}")
+        translated = validate_translated_block(block, translated, f"article block {index}")
         translated_blocks.append(translated)
 
     if len(translated_blocks) != len(blocks):
@@ -3174,6 +3214,18 @@ def translate_article_content(article):
 
     if len(translated_tables) != len(tables):
         raise RuntimeError("Translated table count does not match extracted count")
+
+    translated_image_captions = []
+    for image_index, image_item in enumerate(article.get("images", []), 1):
+        caption = clean_text(image_item.get("caption", ""))
+        if caption:
+            translated_caption = translate_long(caption)
+            if not translated_caption.strip():
+                raise RuntimeError(f"Empty image caption translation at image {image_index}")
+        else:
+            translated_caption = f"شکل {image_index}"
+        translated_image_captions.append(translated_caption)
+    article["translated_image_captions"] = translated_image_captions
 
     original_chars = sum(len(x) for x in blocks)
     translated_chars = sum(len(x) for x in translated_blocks)
@@ -3389,12 +3441,20 @@ def build_full_text_messages(item, article):
 
 
 def _pdf_prepare_text(value):
-    """Shape Persian/Arabic text for ReportLab's left-to-right canvas."""
+    """Shape one plain-text line for ReportLab while preserving mixed LTR runs."""
     text_value = str(value or "")
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display
-        return get_display(arabic_reshaper.reshape(text_value))
+        persian_count = len(re.findall(r"[\u0600-\u06FF]", text_value))
+        latin_count = len(re.findall(r"[A-Za-z]", text_value))
+        base_dir = "R" if persian_count >= latin_count else "L"
+        reshaper = arabic_reshaper.ArabicReshaper(configuration={
+            "delete_harakat": False,
+            "shift_harakat_position": True,
+            "support_ligatures": True,
+        })
+        return get_display(reshaper.reshape(text_value), base_dir=base_dir)
     except ImportError as exc:
         raise RuntimeError(
             "PDF Persian dependencies missing. Install arabic-reshaper and python-bidi."
@@ -3406,63 +3466,55 @@ def _register_pdf_fonts():
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfbase.pdfmetrics import registerFontFamily
 
-    regular = PDF_FONT_REGULAR
-    bold = PDF_FONT_BOLD
-    candidates_regular = [
-        regular,
-        r"C:\Windows\Fonts\tahoma.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Regular.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
-    candidates_bold = [
-        bold,
-        r"C:\Windows\Fonts\tahomabd.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Bold.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
-    regular_path = next((x for x in candidates_regular if x and os.path.isfile(x)), None)
-    bold_path = next((x for x in candidates_bold if x and os.path.isfile(x)), None)
-    if not regular_path:
-        raise RuntimeError(
-            "No Persian-capable TTF font found. Set PDF_FONT_REGULAR to a Persian TTF font path."
-        )
+    project_dir = os.path.dirname(os.path.abspath(__file__))
+    fonts_dir = os.path.join(project_dir, "fonts")
+    os.makedirs(fonts_dir, exist_ok=True)
+    regular_path = PDF_FONT_REGULAR or os.path.join(fonts_dir, "Vazirmatn-Regular.ttf")
+    bold_path = PDF_FONT_BOLD or os.path.join(fonts_dir, "Vazirmatn-Bold.ttf")
+
+    official_base = "https://raw.githubusercontent.com/rastikerdar/vazirmatn/v33.003/fonts/ttf"
+    for font_path, filename in ((regular_path, "Vazirmatn-Regular.ttf"),
+                                (bold_path, "Vazirmatn-Bold.ttf")):
+        if os.path.isfile(font_path) and os.path.getsize(font_path) > 50000:
+            continue
+        try:
+            response = requests.get(f"{official_base}/{filename}", timeout=35)
+            response.raise_for_status()
+            if len(response.content) < 50000:
+                raise RuntimeError("Downloaded font file is unexpectedly small")
+            os.makedirs(os.path.dirname(os.path.abspath(font_path)), exist_ok=True)
+            with open(font_path, "wb") as font_file:
+                font_file.write(response.content)
+            logger.info("Downloaded official Vazirmatn font: %s", filename)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Required Vazirmatn font {filename} is missing and could not be downloaded. "
+                f"Place it in {fonts_dir} or set the corresponding PDF_FONT_* environment variable. "
+                f"Download error: {exc}"
+            ) from exc
+
     pdfmetrics.registerFont(TTFont("SouthPersian", regular_path))
-    if bold_path:
-        pdfmetrics.registerFont(TTFont("SouthPersian-Bold", bold_path))
-    else:
-        pdfmetrics.registerFont(TTFont("SouthPersian-Bold", regular_path))
+    pdfmetrics.registerFont(TTFont("SouthPersian-Bold", bold_path))
     registerFontFamily(
         "SouthPersian", normal="SouthPersian",
         bold="SouthPersian-Bold", italic="SouthPersian",
         boldItalic="SouthPersian-Bold"
     )
+    logger.info("Registered embedded Vazirmatn fonts: regular=%s bold=%s", regular_path, bold_path)
 
 
 def _pdf_safe_paragraph(value):
-    """
-    Build ReportLab-safe markup from plain text. Shape each line separately
-    so bidi/reshaping never processes HTML tags; emit only valid <br/> tags.
-    """
+    """Escape markup first, shape plain text per line, then add safe line breaks."""
     raw = str(value or "")
-    raw = raw.replace("\\r\\n", "\\n").replace("\\r", "\\n")
-    raw = re.sub(r"<\\s*/?\\s*br\\s*/?\\s*>", "\\n", raw, flags=re.IGNORECASE)
-    raw = re.sub(r"</?\\s*p\\s*>", "\\n", raw, flags=re.IGNORECASE)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw = re.sub(r"<\s*/?\s*br\s*/?\s*>", "\n", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"</?\s*p\s*>", "\n", raw, flags=re.IGNORECASE)
     raw = re.sub(r"<[^>]*>", " ", raw)
-
     shaped_lines = []
-    for line in raw.split("\\n"):
-        safe_line = escape(line)
-        shaped_lines.append(_pdf_prepare_text(safe_line) if safe_line else "")
+    for line in raw.split("\n"):
+        shaped = _pdf_prepare_text(line) if line else ""
+        shaped_lines.append(escape(shaped))
     return "<br/>".join(shaped_lines)
-
 
 
 def _pdf_page_number(canvas, doc):
@@ -3596,8 +3648,9 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
     story.append(HRFlowable(width="100%", thickness=1, color=line, spaceBefore=2, spaceAfter=10))
 
     meta_pairs = []
-    for key, label in (("authors", "نویسندگان"), ("journal", "نشریه"),
-                       ("source", "منبع"), ("category", "حوزه تخصصی"), ("date", "تاریخ انتشار")):
+    for key, label in (("type", "نوع محتوا"), ("authors", "نویسندگان"), ("journal", "نشریه"),
+                       ("source", "منبع"), ("category", "حوزه تخصصی"), ("date", "تاریخ انتشار"),
+                       ("doi", "شناسه DOI")):
         value = clean_text(item.get(key, ""))
         if value:
             meta_pairs.append([Paragraph(_pdf_safe_paragraph(label), table_style),
@@ -3620,15 +3673,25 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
 
     source_url = article.get("final_url") or item.get("url", "")
     if source_url:
-        story.append(Paragraph(_pdf_safe_paragraph("نشانی منبع: " + source_url), meta_style))
-        story.append(Spacer(1, 8))
+        story.append(Paragraph(_pdf_safe_paragraph("نشانی منبع اصلی:"), meta_style))
+        source_url_safe = html.escape(str(source_url), quote=True)
+        source_link_style = ParagraphStyle(
+            "SouthSourceLink", parent=styles["Normal"], fontName="Helvetica",
+            fontSize=7.6, leading=11, alignment=TA_LEFT,
+            textColor=colors.HexColor("#315F82"), spaceAfter=7, wordWrap="CJK"
+        )
+        story.append(Paragraph(
+            f'<link href="{source_url_safe}" color="#315F82">{html.escape(str(source_url))}</link>',
+            source_link_style
+        ))
+        story.append(Spacer(1, 5))
     story.append(HRFlowable(width="100%", thickness=0.7, color=line, spaceBefore=3, spaceAfter=8))
 
     # Structured abstract block: clearly separated from the article body.
     raw_abstract = clean_text(item.get("description", ""))
     if raw_abstract:
         try:
-            abstract_fa = clean_text(translate_long(raw_abstract[:1800]))
+            abstract_fa = clean_text(translate_long(raw_abstract))
         except Exception as exc:
             logger.warning("PDF abstract translation failed: %s", exc)
             abstract_fa = ""
@@ -3661,10 +3724,16 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
         story.append(Spacer(1, 7))
 
     block_types = article.get("block_types", [])
-    for index, block in enumerate(translated_blocks):
-        value = str(block or "").strip()
+    content_order = article.get("content_order") or []
+    translated_image_captions = article.get("translated_image_captions", [])
+    image_errors = []
+
+    def append_text_block(index):
+        if index < 0 or index >= len(translated_blocks):
+            return
+        value = str(translated_blocks[index] or "").strip()
         if not value:
-            continue
+            return
         block_type = block_types[index] if index < len(block_types) else "p"
         safe_value = _pdf_safe_paragraph(value)
         if block_type in ("h1", "h2"):
@@ -3680,39 +3749,52 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
         else:
             story.append(Paragraph(safe_value, body_style))
 
-    for idx, table_data in enumerate(translated_tables, 1):
-        caption = table_data.get("caption") or f"جدول {idx}"
-        story.append(Paragraph(_pdf_safe_paragraph(caption), section_style))
+    def append_table(table_index):
+        if table_index < 0 or table_index >= len(translated_tables):
+            return
+        table_data = translated_tables[table_index]
+        caption = table_data.get("caption") or f"جدول {table_index + 1}"
+        story.append(Paragraph(_pdf_safe_paragraph(caption), subsection_style))
         rows = table_data.get("rows", [])
-        if rows:
-            shaped_rows = []
-            for row in rows:
-                shaped_rows.append([
-                    Paragraph(_pdf_safe_paragraph(cell), table_style)
-                    for cell in reversed(row)
-                ])
-            tbl = Table(shaped_rows, repeatRows=1, hAlign="RIGHT")
-            tbl.setStyle(TableStyle([
-                ("FONTNAME", (0,0), (-1,-1), "SouthPersian"),
-                ("ALIGN", (0,0), (-1,-1), "RIGHT"),
-                ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-                ("GRID", (0,0), (-1,-1), 0.45, line),
-                ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#E5ECEF")),
-                ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F7F9FA")]),
-                ("LEFTPADDING", (0,0), (-1,-1), 6),
-                ("RIGHTPADDING", (0,0), (-1,-1), 6),
-                ("TOPPADDING", (0,0), (-1,-1), 6),
-                ("BOTTOMPADDING", (0,0), (-1,-1), 6),
-            ]))
-            story.extend([tbl, Spacer(1, 10)])
+        if not rows:
+            return
+        shaped_rows = []
+        for row in rows:
+            shaped_rows.append([
+                Paragraph(_pdf_safe_paragraph(cell), table_style)
+                for cell in reversed(row)
+            ])
+        tbl = Table(shaped_rows, repeatRows=1, hAlign="RIGHT")
+        tbl.setStyle(TableStyle([
+            ("FONTNAME", (0,0), (-1,-1), "SouthPersian"),
+            ("ALIGN", (0,0), (-1,-1), "RIGHT"),
+            ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+            ("GRID", (0,0), (-1,-1), 0.45, line),
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#E5ECEF")),
+            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F7F9FA")]),
+            ("LEFTPADDING", (0,0), (-1,-1), 6),
+            ("RIGHTPADDING", (0,0), (-1,-1), 6),
+            ("TOPPADDING", (0,0), (-1,-1), 6),
+            ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+        ]))
+        story.extend([tbl, Spacer(1, 10)])
 
-    image_errors = []
-    for idx, image_item in enumerate(article.get("images", []), 1):
+    def append_image(image_index, caption_block=None):
+        if image_index < 0 or image_index >= len(article.get("images", [])):
+            return
+        image_item = article["images"][image_index]
         image_url = image_item.get("url", "")
         image_buffer = download_image(image_url)
         if not image_buffer:
             image_errors.append(image_url)
-            continue
+            caption = None
+            if caption_block is not None and 0 <= caption_block < len(translated_blocks):
+                caption = translated_blocks[caption_block]
+            elif image_index < len(translated_image_captions):
+                caption = translated_image_captions[image_index]
+            if caption:
+                story.append(Paragraph(_pdf_safe_paragraph(caption), caption_style))
+            return
         image_buffer.seek(0)
         try:
             reader = ImageReader(image_buffer)
@@ -3720,13 +3802,53 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
             max_w, max_h = doc.width, 112*mm
             scale = min(max_w / float(iw), max_h / float(ih), 1.0)
             image_flowable = RLImage(image_buffer, width=iw*scale, height=ih*scale)
+            if caption_block is not None and 0 <= caption_block < len(translated_blocks):
+                caption = translated_blocks[caption_block]
+            elif image_index < len(translated_image_captions):
+                caption = translated_image_captions[image_index]
+            else:
+                caption = f"شکل {image_index + 1}"
             story.append(KeepTogether([
                 image_flowable,
-                Paragraph(_pdf_safe_paragraph(image_item.get("caption") or f"شکل {idx}"), caption_style),
+                Paragraph(_pdf_safe_paragraph(caption), caption_style),
                 Spacer(1, 7)
             ]))
         except Exception as exc:
             image_errors.append(f"{image_url} ({exc})")
+
+    if content_order:
+        rendered_blocks, rendered_tables, rendered_images = set(), set(), set()
+        for element in content_order:
+            element_type = element.get("type")
+            index = int(element.get("index", -1))
+            if element_type == "block":
+                append_text_block(index)
+                rendered_blocks.add(index)
+            elif element_type == "table":
+                append_table(index)
+                rendered_tables.add(index)
+            elif element_type == "image":
+                append_image(index, element.get("caption_block"))
+                if element.get("caption_block") is not None:
+                    rendered_blocks.add(int(element.get("caption_block")))
+                rendered_images.add(index)
+        # Compatibility safety: render any element missing from an older/malformed order map.
+        for index in range(len(translated_blocks)):
+            if index not in rendered_blocks:
+                append_text_block(index)
+        for index in range(len(translated_tables)):
+            if index not in rendered_tables:
+                append_table(index)
+        for index in range(len(article.get("images", []))):
+            if index not in rendered_images:
+                append_image(index)
+    else:
+        for index in range(len(translated_blocks)):
+            append_text_block(index)
+        for index in range(len(translated_tables)):
+            append_table(index)
+        for index in range(len(article.get("images", []))):
+            append_image(index)
 
     if image_errors:
         logger.warning("PDF created with %d unavailable images: %s", len(image_errors), "; ".join(image_errors[:5]))
@@ -3740,18 +3862,36 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
     ))
     story.append(Spacer(1, 4))
     story.append(Paragraph(
-        _pdf_safe_paragraph(
-            "منبع اصلی: " + str(source_url or "ثبت نشده") +
-            " | مجوز بازنشر: " + str(article.get("license", "نامشخص"))
-        ), meta_style
+        _pdf_safe_paragraph("وضعیت مجوز بازنشر: " + str(article.get("license", "نامشخص"))),
+        meta_style
     ))
     doc.build(story, onFirstPage=_pdf_page_number, onLaterPages=_pdf_page_number)
+
+    if image_errors and PDF_REQUIRE_ALL_IMAGES:
+        if os.path.isfile(output_path):
+            os.remove(output_path)
+        raise RuntimeError(
+            f"PDF quality gate failed: {len(image_errors)} permitted article image(s) could not be embedded. "
+            "The article was not published with missing figures."
+        )
 
     if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
         raise RuntimeError("PDF generation failed")
     if os.path.getsize(output_path) > PDF_MAX_SIZE:
         os.remove(output_path)
         raise RuntimeError(f"PDF exceeds configured size limit ({PDF_MAX_SIZE} bytes)")
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(output_path, strict=True)
+        if not reader.pages:
+            raise RuntimeError("Generated PDF contains no pages")
+        extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+        if len(re.sub(r"\s+", "", extracted)) < 80:
+            raise RuntimeError("Generated PDF text validation failed: too little extractable text")
+        if "\ufffd" in extracted:
+            raise RuntimeError("Generated PDF contains Unicode replacement characters")
+    except ImportError:
+        logger.warning("pypdf unavailable; PDF structural text validation skipped")
     return output_path
 
 def send_document(file_path, caption=""):
