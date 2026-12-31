@@ -1545,44 +1545,5 @@
     "title": "AI Speeds Up Fab Investigations, but Engineers Still Determine the Root Cause",
     "date": "2026-12-30T13:50:11.354212+00:00",
     "status": "title_deduplication"
-  },
-  "d02c76042aeec2e7e6a90ae49f340de5ed5872feed3b86a62b25fa367cac5421": {
-    "title": "11 Engineering Milestones to Expect in 2027",
-    "source": "IEEE Spectrum",
-    "url": "https://spectrum.ieee.org/engineering-milestones-in-2027",
-    "date": "2026-12-31T11:50:50.380770+00:00",
-    "version": "10.1",
-    "status": "published"
-  },
-  "9bfd4d3380d2c2a7d959cbad4fb741e39c9c1f983921caf58d615ee63d47ff86": {
-    "title": "11 Engineering Milestones to Expect in 2027",
-    "date": "2026-12-31T11:50:50.380770+00:00",
-    "status": "title_deduplication"
-  },
-  "2d95b016f60f008332059b4dfdb6ef6597b43772ecc671494e02a641a906e1c0": {
-    "title": "Brain-Like Computing Is Coming to Consumers in 2027",
-    "source": "IEEE Spectrum",
-    "url": "https://spectrum.ieee.org/neuromorphic-gadgets",
-    "date": "2026-12-31T11:51:06.457638+00:00",
-    "version": "10.1",
-    "status": "published"
-  },
-  "2530a2dd30dde42d3892611d48670f316dd240790f330732853888bfa99ace8a": {
-    "title": "Brain-Like Computing Is Coming to Consumers in 2027",
-    "date": "2026-12-31T11:51:06.457638+00:00",
-    "status": "title_deduplication"
-  },
-  "60b3ca154f33c46c756c0bda628a0b9ff902dddb6fdd8eb7fe281c98a5bd5f1c": {
-    "title": "Applications and Extensions of Heuristic Learning: Joint Optimization and Incremental Module Replacement in Robotics and Computer Vision",
-    "source": "arXiv",
-    "url": "https://arxiv.org/abs/2612.48653v1",
-    "date": "2026-12-31T11:57:31.995919+00:00",
-    "version": "10.1",
-    "status": "published"
-  },
-  "ca4c6201f4feed678a8b94ccd09b253761c35739a4607b3f7c6e1e86b691d397": {
-    "title": "Applications and Extensions of Heuristic Learning: Joint Optimization and Incremental Module Replacement in Robotics and Computer Vision",
-    "date": "2026-12-31T11:57:31.995919+00:00",
-    "status": "title_deduplication"
   }
 }
