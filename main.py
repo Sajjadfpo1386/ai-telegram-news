@@ -26,7 +26,7 @@ from PIL import Image
 # VERSION 10.3
 # =====================================================
 
-VERSION = "10.3"
+VERSION = "10.4"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
@@ -3523,7 +3523,7 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
     )
     title_style = ParagraphStyle(
         "SouthTitle", parent=styles["Title"], fontName="SouthPersian-Bold",
-        fontSize=21, leading=34, alignment=TA_RIGHT, textColor=ink,
+        fontSize=20, leading=29, alignment=TA_RIGHT, textColor=ink,
         spaceBefore=2, spaceAfter=11, wordWrap="RTL"
     )
     english_title_style = ParagraphStyle(
@@ -3533,16 +3533,16 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
     )
     section_style = ParagraphStyle(
         "SouthSection", parent=styles["Heading2"], fontName="SouthPersian-Bold",
-        fontSize=14, leading=24, alignment=TA_RIGHT, textColor=ink,
+        fontSize=13.5, leading=21, alignment=TA_RIGHT, textColor=ink,
         spaceBefore=13, spaceAfter=6, keepWithNext=True, wordWrap="RTL"
     )
     subsection_style = ParagraphStyle(
-        "SouthSubsection", parent=section_style, fontSize=12.2, leading=21,
+        "SouthSubsection", parent=section_style, fontSize=11.5, leading=18,
         spaceBefore=10, spaceAfter=5
     )
     body_style = ParagraphStyle(
         "SouthBody", parent=styles["BodyText"], fontName="SouthPersian",
-        fontSize=11.2, leading=22, alignment=TA_JUSTIFY,
+        fontSize=10.4, leading=17.2, alignment=TA_JUSTIFY,
         textColor=colors.HexColor("#202A30"), spaceAfter=9,
         wordWrap="RTL", splitLongWords=1, allowWidows=0, allowOrphans=0
     )
@@ -3567,8 +3567,8 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
 
     doc = SimpleDocTemplate(
         output_path, pagesize=A4,
-        rightMargin=21*mm, leftMargin=21*mm,
-        topMargin=22*mm, bottomMargin=22*mm,
+        rightMargin=20*mm, leftMargin=20*mm,
+        topMargin=22*mm, bottomMargin=20*mm,
         title=str(item.get("title", "SOUTH SCIENCE")),
         author="SOUTH SCIENCE",
         subject=str(item.get("category", "Scientific article")),
@@ -3623,6 +3623,42 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
         story.append(Paragraph(_pdf_safe_paragraph("نشانی منبع: " + source_url), meta_style))
         story.append(Spacer(1, 8))
     story.append(HRFlowable(width="100%", thickness=0.7, color=line, spaceBefore=3, spaceAfter=8))
+
+    # Structured abstract block: clearly separated from the article body.
+    raw_abstract = clean_text(item.get("description", ""))
+    if raw_abstract:
+        try:
+            abstract_fa = clean_text(translate_long(raw_abstract[:1800]))
+        except Exception as exc:
+            logger.warning("PDF abstract translation failed: %s", exc)
+            abstract_fa = ""
+        if abstract_fa:
+            abstract_heading = ParagraphStyle(
+                "SouthAbstractHeading", parent=section_style,
+                fontSize=13, leading=20, spaceBefore=5, spaceAfter=5
+            )
+            abstract_body = ParagraphStyle(
+                "SouthAbstractBody", parent=body_style,
+                fontSize=9.8, leading=16.5, backColor=pale,
+                borderColor=line, borderWidth=0.5, borderPadding=8,
+                spaceBefore=2, spaceAfter=9
+            )
+            story.append(Paragraph(_pdf_safe_paragraph("چکیده"), abstract_heading))
+            story.append(Paragraph(_pdf_safe_paragraph(abstract_fa), abstract_body))
+
+    raw_keywords = item.get("keywords", [])
+    if isinstance(raw_keywords, str):
+        raw_keywords = [x.strip() for x in re.split(r"[,;|]", raw_keywords) if x.strip()]
+    if raw_keywords:
+        keyword_text = "، ".join(str(x) for x in raw_keywords[:12])
+        try:
+            keyword_text = translate_long(keyword_text)
+        except Exception:
+            pass
+        story.append(Paragraph(
+            _pdf_safe_paragraph("کلیدواژه‌ها: " + keyword_text), meta_style
+        ))
+        story.append(Spacer(1, 7))
 
     block_types = article.get("block_types", [])
     for index, block in enumerate(translated_blocks):
@@ -3697,8 +3733,17 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
 
     story.extend([Spacer(1, 12), HRFlowable(width="100%", thickness=0.6, color=line, spaceBefore=4, spaceAfter=7)])
     story.append(Paragraph(
-        _pdf_safe_paragraph("پایان مقاله | SOUTH SCIENCE | وضعیت مجوز: " + str(article.get("license", "نامشخص"))),
-        meta_style
+        _pdf_safe_paragraph(
+            "یادداشت انتشار: این نسخه، ترجمه فارسی محتوای استخراج‌شده از منبع اصلی است. "
+            "برای استناد علمی، نسخه اصلی و اطلاعات کتاب‌شناختی آن ملاک است."
+        ), meta_style
+    ))
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        _pdf_safe_paragraph(
+            "منبع اصلی: " + str(source_url or "ثبت نشده") +
+            " | مجوز بازنشر: " + str(article.get("license", "نامشخص"))
+        ), meta_style
     ))
     doc.build(story, onFirstPage=_pdf_page_number, onLaterPages=_pdf_page_number)
 
@@ -3723,51 +3768,66 @@ def send_document(file_path, caption=""):
 
 
 def build_pdf_intro(item):
-    """Build a compact, branded Telegram preview for each selected article."""
+    """Create a concise, editorial-quality Telegram article announcement."""
     raw_title = clean_text(item.get("title", ""))
-    title = translate_long(raw_title) if raw_title else "بدون عنوان"
+    title = translate_long(raw_title) if raw_title else "عنوان در دسترس نیست"
     raw_summary = clean_text(item.get("description", ""))
     summary = ""
     if raw_summary:
         try:
-            summary = translate_long(raw_summary[:900])
+            summary = clean_text(translate_long(raw_summary[:1500]))
         except Exception as exc:
-            logger.warning("Preview summary translation failed: %s", exc)
-            summary = raw_summary[:420]
-    summary = clean_text(summary)
-    if len(summary) > 620:
-        summary = summary[:617].rsplit(" ", 1)[0] + "…"
+            logger.warning("Telegram abstract translation failed: %s", exc)
+            summary = ""
+    if len(summary) > 1050:
+        summary = summary[:1047].rsplit(" ", 1)[0] + "…"
 
     esc = html.escape
-    kind_label = "مقاله پژوهشی" if item.get("type") == "paper" else (
-        "خبر دانشگاهی" if item.get("type") == "university" else "خبر علمی"
+    kind = item.get("type", "paper")
+    kind_label = "مقاله پژوهشی" if kind == "paper" else (
+        "پژوهش دانشگاهی" if kind == "university" else "خبر علمی"
     )
+    category = clean_text(item.get("category", ""))
+    authors = clean_text(item.get("authors", ""))
+    journal = clean_text(item.get("journal", ""))
+    source = clean_text(item.get("source", ""))
+    date = clean_text(item.get("date", ""))
+    doi = clean_text(item.get("doi", ""))
+
     parts = [
-        "<b>🔬 SOUTH SCIENCE</b>",
-        "<code>━━━━━━━━━━━━━━━━━━</code>",
-        "<b>📌 " + esc(title) + "</b>",
+        "<b>SOUTH SCIENCE</b>  <i> | علم، پژوهش و فناوری</i>",
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>",
+        "<b>" + esc(title) + "</b>",
         "",
-        "<b>🧭 نوع محتوا:</b> " + esc(kind_label),
+        "<b>معرفی پژوهش</b>",
+        "نوع: " + esc(kind_label),
     ]
-    if item.get("category"):
-        parts.append("<b>🏷 حوزه:</b> " + esc(str(item["category"])))
-    if item.get("authors"):
-        parts.append("<b>👥 نویسندگان:</b> " + esc(str(item["authors"])[:240]))
-    if item.get("journal"):
-        parts.append("<b>📚 نشریه:</b> " + esc(str(item["journal"])[:180]))
-    if item.get("source"):
-        parts.append("<b>🔎 منبع:</b> " + esc(str(item["source"])))
-    if item.get("date"):
-        parts.append("<b>📅 تاریخ:</b> " + esc(str(item["date"])))
+    if category:
+        parts.append("حوزه: " + esc(category))
+    if authors:
+        parts.append("نویسندگان: " + esc(authors[:300]))
+    if journal:
+        parts.append("نشریه/محل انتشار: " + esc(journal[:220]))
+    if source:
+        parts.append("ناشر یا پایگاه: " + esc(source[:160]))
+    if date:
+        parts.append("تاریخ انتشار: " + esc(date))
+    if doi:
+        parts.append("DOI: <code>" + esc(doi[:180]) + "</code>")
     if summary:
-        parts.extend(["", "<b>💡 چکیده فارسی</b>", esc(summary)])
+        parts.extend(["", "<b>چکیده و مسئله پژوهش</b>", esc(summary)])
     parts.extend([
         "",
-        "<code>━━━━━━━━━━━━━━━━━━</code>",
-        "📄 فایل PDF شامل متن ترجمه‌شده در پیام بعدی ارسال می‌شود.",
-        "<i>ترجمه ماشینی است؛ برای استناد علمی به منبع اصلی مراجعه کنید.</i>"
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>",
+        "📄 <b>نسخه فارسی مقاله</b>",
+        "فایل پیوست شامل متن ترجمه‌شده، ساختار بخش‌ها و عناصر علمیِ قابل استخراج از منبع است.",
+        "<i>ترجمه ماشینی است و جایگزین نسخه رسمی ناشر یا داوری علمی نیست.</i>",
+        "<i>در صورت ناقص بودن استخراج شکل، جدول یا فرمول، نسخه اصلی را بررسی کنید.</i>"
     ])
-    return "\n".join(parts)
+    message = "\n".join(parts)
+    if len(message) > 3900:
+        message = message[:3890].rsplit(" ", 1)[0] + "…"
+    return message
 
 
 def build_article_keyboard(item):
@@ -4196,7 +4256,7 @@ def publish_item(item):
             time.sleep(TELEGRAM_MESSAGE_DELAY)
 
         if not record.get("document_sent"):
-            result = send_document(pdf_path, caption="📄 مقاله/خبر کامل فارسی | SOUTH SCIENCE")
+            result = send_document(pdf_path, caption="SOUTH SCIENCE | نسخه فارسی مقاله پژوهشی\nترجمه ماشینی؛ نسخه اصلی ناشر مرجع است.")
             record["document_sent"] = True
             record["telegram_document_message_id"] = (
                 result.get("result", {}).get("message_id")
@@ -4206,7 +4266,7 @@ def publish_item(item):
             save_publication_state(state)
 
         clear_publication_record(item_id)
-        logger.info("Full PDF published: %s", pdf_path)
+        logger.info("ACADEMIC PDF DELIVERED | item=%s | file=%s", item_id, pdf_path)
         return True
     except Exception as exc:
         logger.exception("PDF delivery failed; publication can be retried: %s", exc)
