@@ -59,13 +59,16 @@ MAX_HISTORY_ITEMS = 10000
 # PUBLICATION LIMITS
 # =====================================================
 
-MAX_POSTS_PER_RUN = 6
+MAX_POSTS_PER_RUN = 7
 
 MAX_UNIVERSITY_PER_RUN = 2
 
 MAX_NEWS_PER_RUN = 2
 
-MAX_PAPERS_PER_RUN = 2
+MAX_PAPERS_PER_RUN = 3
+
+# حداقل فاصله بین شروع دو نوبت انتشار
+PUBLICATION_INTERVAL_MINUTES = 100
 
 MAX_NEWS_PER_CATEGORY = 2
 
@@ -714,6 +717,46 @@ def load_publication_state():
 def save_publication_state(state):
     with STATE_LOCK:
         atomic_save(PUBLICATION_STATE_FILE, state)
+
+
+def publication_is_due():
+    """Allow one publication batch every 100 minutes.
+
+    The timestamp is stored in publication_state.json, which must be
+    committed by the GitHub Actions workflow so it survives new runners.
+    """
+    state = load_publication_state()
+    now = datetime.now(timezone.utc)
+    last_run = state.get("last_batch_started_at")
+
+    if last_run:
+        try:
+            last_time = datetime.fromisoformat(str(last_run))
+            if last_time.tzinfo is None:
+                last_time = last_time.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            logger.warning("Invalid last_batch_started_at; resetting schedule.")
+            last_time = None
+
+        if last_time is not None:
+            elapsed = (now - last_time).total_seconds()
+            required = PUBLICATION_INTERVAL_MINUTES * 60
+            if elapsed < required:
+                remaining = int(required - elapsed)
+                logger.info(
+                    "Publication skipped. Next batch in about %d minute(s).",
+                    (remaining + 59) // 60
+                )
+                return False
+
+    # ثبت شروع نوبت قبل از جمع‌آوری/انتشار برای جلوگیری از اجرای تکراری
+    state["last_batch_started_at"] = now.isoformat()
+    save_publication_state(state)
+    logger.info(
+        "Publication batch authorized. Interval: %d minutes.",
+        PUBLICATION_INTERVAL_MINUTES
+    )
+    return True
 
 
 def item_identity(item):
@@ -4205,6 +4248,11 @@ def main():
         raise RuntimeError(
             "BOT_TOKEN or CHANNEL_ID is missing"
         )
+
+    # اجرای دستی و زمان‌بندی‌شده هر دو از همین کنترل عبور می‌کنند.
+    if not publication_is_due():
+        logger.info("No publication batch due; exiting without publishing.")
+        return
 
     logger.info(
         "SOUTH SCIENCE BOT v%s STARTED",
