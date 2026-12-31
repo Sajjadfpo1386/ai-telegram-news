@@ -23,10 +23,10 @@ from PIL import Image
 
 # =====================================================
 # SOUTH SCIENCE TELEGRAM BOT
-# VERSION 9.0
+# VERSION 10.1
 # =====================================================
 
-VERSION = "9.1"
+VERSION = "10.1"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
@@ -763,6 +763,16 @@ def translate_chunk(chunk):
         return ""
 
     chunk = str(chunk).strip()
+
+    # Do not send numeric cells, punctuation, or standalone equations to
+    # public translation services. This prevents pointless requests (for
+    # example, "0") and avoids corrupting scientific notation.
+    if (
+        re.fullmatch(r"[\d\s.,;:%+\-−×÷=<>≤≥≈~()\[\]{}\\/^_*|]+", chunk)
+        or re.fullmatch(r"[A-Za-z]{1,3}", chunk)
+        or ("\\" in chunk and not re.search(r"\b[A-Za-z]{4,}\b", chunk))
+    ):
+        return chunk
 
     # Skip only text that is predominantly Persian, not any chunk that
     # happens to contain a Persian character.
@@ -3331,9 +3341,22 @@ def _register_pdf_fonts():
 
 
 def _pdf_safe_paragraph(value):
-    value = escape(str(value or ""))
-    value = value.replace("\n", "<br/>")
-    return _pdf_prepare_text(value)
+    """
+    Build ReportLab-safe markup from plain text. Shape each line separately
+    so bidi/reshaping never processes HTML tags; emit only valid <br/> tags.
+    """
+    raw = str(value or "")
+    raw = raw.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+    raw = re.sub(r"<\\s*/?\\s*br\\s*/?\\s*>", "\\n", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"</?\\s*p\\s*>", "\\n", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"<[^>]*>", " ", raw)
+
+    shaped_lines = []
+    for line in raw.split("\\n"):
+        safe_line = escape(line)
+        shaped_lines.append(_pdf_prepare_text(safe_line) if safe_line else "")
+    return "<br/>".join(shaped_lines)
+
 
 
 def _pdf_page_number(canvas, doc):
