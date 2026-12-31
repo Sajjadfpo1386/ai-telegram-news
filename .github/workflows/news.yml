@@ -1,8 +1,10 @@
-name: SOUTH SCIENCE BOT 10.0
+name: SOUTH SCIENCE BOT 10.3
 
 on:
   schedule:
-    - cron: '30 5 * * *'
+    # بررسی زمان انتشار هر ۵ دقیقه
+    - cron: '*/5 * * * *'
+
   workflow_dispatch:
 
 permissions:
@@ -14,10 +16,13 @@ concurrency:
 
 jobs:
   publish-news:
+
     runs-on: ubuntu-latest
+
     timeout-minutes: 45
 
     steps:
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -46,7 +51,7 @@ jobs:
 
       - name: Validate Python
         run: |
-          python -m py_compile main.py
+          python -m py_compile main.py modules/*.py
 
       - name: Run SOUTH SCIENCE BOT
         env:
@@ -61,7 +66,9 @@ jobs:
       - name: Save Publication States
         if: always()
         run: |
+
           git config user.name "SOUTH SCIENCE BOT"
+
           git config user.email "south-science-bot@users.noreply.github.com"
 
           for file in published.json image_history.json publication_state.json; do
@@ -71,9 +78,15 @@ jobs:
           done
 
           if ! git diff --cached --quiet; then
+
             git commit -m "Persist SOUTH SCIENCE publication state" || true
+
             git pull --rebase origin "${GITHUB_REF_NAME}"
+
             git push origin "HEAD:${GITHUB_REF_NAME}"
+
           else
+
             echo "No publication state changes"
+
           fi
