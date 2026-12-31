@@ -1597,5 +1597,31 @@
     "title": "Wireless AI for Science: Toward a New Paradigm for Wireless Research",
     "date": "2026-12-31T14:21:01.459301+00:00",
     "status": "title_deduplication"
+  },
+  "2f1792d1573d1c2b274ea678f7728d11b9ba9ddbac36077da5be0a3341abea20": {
+    "title": "Humanoid Robots Take a Step Back From Legs",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/wheeled-humanoid-robot",
+    "date": "2026-12-31T15:12:04.311655+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "025e0b877ad6c5d4a6d6dcd62bed4443f12ccd97a0025c1247575c1d48cd0723": {
+    "title": "Humanoid Robots Take a Step Back From Legs",
+    "date": "2026-12-31T15:12:04.311655+00:00",
+    "status": "title_deduplication"
+  },
+  "0e3c0fe9d3f563f938e77abf05b525cdbbd868d6ab5bf980f5ae9a0c595f7560": {
+    "title": "The “impossible” LED breakthrough that could change everything",
+    "source": "ScienceDaily Electronics",
+    "url": "https://www.sciencedaily.com/releases/2026/12/261222034215.htm",
+    "date": "2026-12-31T15:12:26.479342+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "2261a4dcee57db92ac422da7964ab12909a3899c16f78ac90d077df24906483a": {
+    "title": "The “impossible” LED breakthrough that could change everything",
+    "date": "2026-12-31T15:12:26.479342+00:00",
+    "status": "title_deduplication"
   }
 }
