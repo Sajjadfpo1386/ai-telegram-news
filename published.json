@@ -1623,5 +1623,31 @@
     "title": "The “impossible” LED breakthrough that could change everything",
     "date": "2026-12-31T15:12:26.479342+00:00",
     "status": "title_deduplication"
+  },
+  "b2042c14f6b7edc02b7ded6f6f1824f1df6802ddaec3bac78f25354be2309c62": {
+    "title": "Engineer Turns Basic Computer Science Into a Family Board Game",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/computer-science-board-game",
+    "date": "2026-12-31T20:47:50.500652+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "5386cb1ad49d16ff8a8179117eef9d5dfd8f5ad3bcc7cbdf4237197d43d3e209": {
+    "title": "Engineer Turns Basic Computer Science Into a Family Board Game",
+    "date": "2026-12-31T20:47:50.500652+00:00",
+    "status": "title_deduplication"
+  },
+  "162227bf2553824af159c60747a9182b268d44bbac10785b7953fc05478d21d7": {
+    "title": "Here’s to a Year of Innovating Interestingly",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/weird-times-in-tech",
+    "date": "2026-12-31T20:48:18.027215+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "f206a0f927e68ca511cb019ba2fd5db9dec65f5dff51ec88e9f5678eb242585b": {
+    "title": "Here’s to a Year of Innovating Interestingly",
+    "date": "2026-12-31T20:48:18.027215+00:00",
+    "status": "title_deduplication"
   }
 }
