@@ -23,10 +23,10 @@ from PIL import Image
 
 # =====================================================
 # SOUTH SCIENCE TELEGRAM BOT
-# VERSION 10.1
+# VERSION 10.3
 # =====================================================
 
-VERSION = "10.1"
+VERSION = "10.3"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
@@ -2563,6 +2563,57 @@ def importance(item):
 
 
 # =====================================================
+# EDITORIAL QUALITY GATE
+# =====================================================
+
+MIN_EDITORIAL_SCORE = int(os.getenv("MIN_EDITORIAL_SCORE", "3"))
+MAX_ARTICLE_AGE_DAYS = int(os.getenv("MAX_ARTICLE_AGE_DAYS", "45"))
+
+
+def editorial_quality_reason(item):
+    """Return a rejection reason for weak/off-topic/stale science items."""
+    kind = item.get("type")
+    if kind not in ("paper", "news"):
+        return None
+
+    title = clean_text(item.get("title", ""))
+    description = clean_text(item.get("description", ""))
+    category = item.get("category")
+
+    if len(title) < 24:
+        return "عنوان بسیار کوتاه یا ناقص"
+    if len(description) < (180 if kind == "paper" else 100):
+        return "چکیده/توضیحات ناکافی"
+    if category not in CATEGORIES:
+        return "خارج از حوزه‌های تخصصی"
+
+    combined = (title + " " + description).lower()
+    if not any(term.lower() in combined for term in CATEGORIES[category]):
+        return "ارتباط موضوعی ضعیف با دسته‌بندی"
+
+    low_value = (
+        "appointed", "ceremony", "obituary", "donation", "alumni",
+        "athletics", "award ceremony", "campus event", "open day",
+        "student life", "commencement", "job opening", "webinar"
+    )
+    if any(term in title.lower() for term in low_value):
+        return "خبر اداری/تشریفاتی یا غیرپژوهشی"
+
+    try:
+        raw_date = str(item.get("date", ""))[:10]
+        published_at = datetime.strptime(raw_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        age_days = (datetime.now(timezone.utc) - published_at).days
+        if age_days < -1 or age_days > MAX_ARTICLE_AGE_DAYS:
+            return "قدیمی یا دارای تاریخ نامعتبر"
+    except (TypeError, ValueError):
+        return "تاریخ انتشار نامشخص"
+
+    if importance(item) < MIN_EDITORIAL_SCORE:
+        return "امتیاز تحریریه پایین"
+    return None
+
+
+# =====================================================
 # SELECTION
 # =====================================================
 
@@ -2589,8 +2640,19 @@ def limit_items(items):
         "paper": 0
     }
 
+    eligible = []
+    rejected = 0
+    for candidate in items:
+        reason = editorial_quality_reason(candidate)
+        if reason:
+            rejected += 1
+            logger.debug("Editorial filter rejected '%s': %s", candidate.get("title", ""), reason)
+        else:
+            eligible.append(candidate)
+
+    logger.info("Editorial quality gate: accepted=%d rejected=%d", len(eligible), rejected)
     ordered = sorted(
-        items,
+        eligible,
         key=importance,
         reverse=True
     )
@@ -2807,33 +2869,28 @@ def extract_tables(root):
 
 
 
-def extract_article_blocks(root):
-    """
-    Extract headings, paragraphs, quotations and list items in document order.
-    Do not discard short but meaningful headings or list entries.
-    """
+def extract_article_blocks(root, with_types=False):
+    """Extract article blocks in document order and optionally retain HTML block types."""
     blocks = []
+    block_types = []
     seen = set()
     allowed = ["h1", "h2", "h3", "h4", "p", "blockquote", "li"]
 
     for node in root.find_all(allowed):
-        # Avoid duplicate parent text when nested block elements exist.
         if node.find(allowed):
             continue
-
         text = clean_text(node.get_text(" ", strip=True))
         if not text or len(text) < 12:
             continue
-
         fingerprint = re.sub(r"\s+", " ", text).strip().casefold()
         if fingerprint in seen:
             continue
-
         seen.add(fingerprint)
         blocks.append(text)
+        block_types.append(node.name.lower())
 
     logger.info("Extracted article text blocks: %d", len(blocks))
-    return blocks
+    return (blocks, block_types) if with_types else blocks
 
 
 def calculate_article_size(blocks, tables):
@@ -2882,7 +2939,7 @@ def extract_full_article(item):
     root = choose_article_root(soup)
 
     tables = extract_tables(root) if PRESERVE_TABLES else []
-    blocks = extract_article_blocks(root)
+    blocks, block_types = extract_article_blocks(root, with_types=True)
 
     if PRESERVE_CAPTIONS:
         for figure in root.find_all("figure"):
@@ -2893,6 +2950,7 @@ def extract_full_article(item):
                     value = "زیرنویس شکل: " + caption_text
                     if value not in blocks:
                         blocks.append(value)
+                        block_types.append("caption")
 
     images = extract_images_from_article(root, response.url)
     total_chars = calculate_article_size(blocks, tables)
@@ -2913,6 +2971,7 @@ def extract_full_article(item):
 
     return {
         "blocks": blocks,
+        "block_types": block_types,
         "tables": tables,
         "images": images,
         "license": item.get("license", ""),
@@ -3308,19 +3367,23 @@ def _register_pdf_fonts():
     bold = PDF_FONT_BOLD
     candidates_regular = [
         regular,
-        r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Regular.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
     ]
     candidates_bold = [
         bold,
-        r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\tahomabd.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Bold.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
     ]
     regular_path = next((x for x in candidates_regular if x and os.path.isfile(x)), None)
     bold_path = next((x for x in candidates_bold if x and os.path.isfile(x)), None)
@@ -3360,26 +3423,42 @@ def _pdf_safe_paragraph(value):
 
 
 def _pdf_page_number(canvas, doc):
+    """Consistent academic running header, divider and footer on every page."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+
+    page_width, page_height = A4
     canvas.saveState()
+    canvas.setStrokeColor(colors.HexColor("#D9E1E8"))
+    canvas.setLineWidth(0.55)
+    canvas.line(20*mm, page_height - 15*mm, page_width - 20*mm, page_height - 15*mm)
+    canvas.setFont("SouthPersian-Bold", 8)
+    canvas.setFillColor(colors.HexColor("#243746"))
+    brand = _pdf_prepare_text("SOUTH SCIENCE | دانش و پژوهش")
+    canvas.drawRightString(page_width - 20*mm, page_height - 11.5*mm, brand)
+
+    canvas.setStrokeColor(colors.HexColor("#D9E1E8"))
+    canvas.line(20*mm, 15*mm, page_width - 20*mm, 15*mm)
     canvas.setFont("SouthPersian", 8)
-    label = _pdf_prepare_text(f"SOUTH SCIENCE  |  صفحه {doc.page}")
-    canvas.drawRightString(550, 22, label)
+    canvas.setFillColor(colors.HexColor("#657786"))
+    page_label = _pdf_prepare_text(f"صفحه {doc.page}")
+    canvas.drawRightString(page_width - 20*mm, 10.5*mm, page_label)
+    canvas.drawString(20*mm, 10.5*mm, "SOUTH SCIENCE")
     canvas.restoreState()
 
-
 def create_article_pdf(item, article, translated_blocks, translated_tables):
-    """Create a complete single PDF document for an extracted article/news item."""
+    """Render a clean, journal-style Persian A4 article PDF."""
     from reportlab.lib import colors
-    from reportlab.lib.enums import TA_RIGHT, TA_CENTER
+    from reportlab.lib.enums import TA_RIGHT, TA_CENTER, TA_JUSTIFY, TA_LEFT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.platypus import (
         SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
-        Image as RLImage, KeepTogether, PageBreak
+        Image as RLImage, KeepTogether, HRFlowable
     )
     from reportlab.lib.utils import ImageReader
-    import tempfile
 
     _register_pdf_fonts()
     os.makedirs(PDF_OUTPUT_DIR, exist_ok=True)
@@ -3387,92 +3466,167 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(identity))[:80]
     output_path = os.path.join(PDF_OUTPUT_DIR, f"south_science_{safe_id}.pdf")
 
+    ink = colors.HexColor("#243746")
+    muted = colors.HexColor("#647684")
+    accent = colors.HexColor("#477C78")
+    pale = colors.HexColor("#F1F5F6")
+    line = colors.HexColor("#DCE4E8")
+
     styles = getSampleStyleSheet()
+    brand_style = ParagraphStyle(
+        "SouthBrand", parent=styles["Normal"], fontName="SouthPersian-Bold",
+        fontSize=9, leading=14, textColor=colors.white, alignment=TA_RIGHT,
+        spaceAfter=0
+    )
     title_style = ParagraphStyle(
         "SouthTitle", parent=styles["Title"], fontName="SouthPersian-Bold",
-        fontSize=19, leading=29, alignment=TA_RIGHT, spaceAfter=12
+        fontSize=21, leading=34, alignment=TA_RIGHT, textColor=ink,
+        spaceBefore=2, spaceAfter=11, wordWrap="RTL"
     )
-    heading_style = ParagraphStyle(
-        "SouthHeading", parent=styles["Heading2"], fontName="SouthPersian-Bold",
-        fontSize=13, leading=21, alignment=TA_RIGHT, spaceBefore=12, spaceAfter=7
+    english_title_style = ParagraphStyle(
+        "SouthEnglishTitle", parent=styles["Normal"], fontName="Helvetica",
+        fontSize=9, leading=13, alignment=TA_LEFT, textColor=muted,
+        spaceAfter=9, wordWrap="LTR"
+    )
+    section_style = ParagraphStyle(
+        "SouthSection", parent=styles["Heading2"], fontName="SouthPersian-Bold",
+        fontSize=14, leading=24, alignment=TA_RIGHT, textColor=ink,
+        spaceBefore=13, spaceAfter=6, keepWithNext=True, wordWrap="RTL"
+    )
+    subsection_style = ParagraphStyle(
+        "SouthSubsection", parent=section_style, fontSize=12.2, leading=21,
+        spaceBefore=10, spaceAfter=5
     )
     body_style = ParagraphStyle(
         "SouthBody", parent=styles["BodyText"], fontName="SouthPersian",
-        fontSize=10.5, leading=19, alignment=TA_RIGHT,
-        spaceAfter=8, wordWrap="RTL"
+        fontSize=11.2, leading=22, alignment=TA_JUSTIFY,
+        textColor=colors.HexColor("#202A30"), spaceAfter=9,
+        wordWrap="RTL", splitLongWords=1, allowWidows=0, allowOrphans=0
+    )
+    quote_style = ParagraphStyle(
+        "SouthQuote", parent=body_style, leftIndent=9*mm, rightIndent=4*mm,
+        borderColor=accent, borderWidth=1.2, borderPadding=7,
+        textColor=colors.HexColor("#40535D"), spaceBefore=5, spaceAfter=11
     )
     meta_style = ParagraphStyle(
-        "SouthMeta", parent=body_style, fontSize=8.5, leading=14,
-        textColor=colors.HexColor("#555555"), spaceAfter=4
+        "SouthMeta", parent=styles["Normal"], fontName="SouthPersian",
+        fontSize=9.2, leading=16, alignment=TA_RIGHT,
+        textColor=muted, spaceAfter=2, wordWrap="RTL"
+    )
+    table_style = ParagraphStyle(
+        "SouthTable", parent=meta_style, fontSize=9.1, leading=15,
+        textColor=ink, spaceAfter=0
     )
     caption_style = ParagraphStyle(
-        "SouthCaption", parent=body_style, fontSize=8.5,
-        textColor=colors.HexColor("#555555"), alignment=TA_CENTER
+        "SouthCaption", parent=meta_style, fontSize=9, leading=15,
+        alignment=TA_CENTER, textColor=muted, spaceBefore=4, spaceAfter=10
     )
 
     doc = SimpleDocTemplate(
         output_path, pagesize=A4,
-        rightMargin=20*mm, leftMargin=20*mm,
-        topMargin=18*mm, bottomMargin=18*mm,
+        rightMargin=21*mm, leftMargin=21*mm,
+        topMargin=22*mm, bottomMargin=22*mm,
         title=str(item.get("title", "SOUTH SCIENCE")),
-        author="SOUTH SCIENCE"
+        author="SOUTH SCIENCE",
+        subject=str(item.get("category", "Scientific article")),
+        pageCompression=1
     )
+
     story = []
     title_fa = translate_long(item.get("title", ""))
-    title_en = item.get("title", "")
-    story.append(Paragraph(_pdf_safe_paragraph("SOUTH SCIENCE"), heading_style))
-    story.append(Paragraph(_pdf_safe_paragraph(title_fa), title_style))
+    title_en = clean_text(item.get("title", ""))
+
+    brand_box = Table([[Paragraph(_pdf_safe_paragraph("SOUTH SCIENCE | مقاله و گزارش علمی"), brand_style)]],
+                      colWidths=[doc.width], hAlign="RIGHT")
+    brand_box.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,-1), ink),
+        ("LINEBEFORE", (0,0), (0,-1), 4, accent),
+        ("LEFTPADDING", (0,0), (-1,-1), 10),
+        ("RIGHTPADDING", (0,0), (-1,-1), 10),
+        ("TOPPADDING", (0,0), (-1,-1), 8),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 8),
+    ]))
+    story.extend([brand_box, Spacer(1, 13)])
+    story.append(Paragraph(_pdf_safe_paragraph(title_fa or title_en or "بدون عنوان"), title_style))
     if title_en and title_en != title_fa:
-        story.append(Paragraph(_pdf_safe_paragraph(title_en), meta_style))
-    meta = []
+        story.append(Paragraph(_pdf_safe_paragraph(title_en), english_title_style))
+    story.append(HRFlowable(width="100%", thickness=1, color=line, spaceBefore=2, spaceAfter=10))
+
+    meta_pairs = []
     for key, label in (("authors", "نویسندگان"), ("journal", "نشریه"),
-                       ("source", "منبع"), ("category", "حوزه"), ("date", "تاریخ")):
-        value = item.get(key)
+                       ("source", "منبع"), ("category", "حوزه تخصصی"), ("date", "تاریخ انتشار")):
+        value = clean_text(item.get(key, ""))
         if value:
-            meta.append(f"{label}: {value}")
-    if meta:
-        story.append(Paragraph(_pdf_safe_paragraph(" | ".join(meta)), meta_style))
+            meta_pairs.append([Paragraph(_pdf_safe_paragraph(label), table_style),
+                               Paragraph(_pdf_safe_paragraph(value), table_style)])
+    if meta_pairs:
+        # Right-to-left order: value column appears on the right in the PDF.
+        meta_table = Table([list(reversed(row)) for row in meta_pairs],
+                           colWidths=[doc.width*0.72, doc.width*0.28], hAlign="RIGHT")
+        meta_table.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,-1), pale),
+            ("TEXTCOLOR", (0,0), (-1,-1), muted),
+            ("LINEBELOW", (0,0), (-1,-1), 0.35, line),
+            ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+            ("LEFTPADDING", (0,0), (-1,-1), 8),
+            ("RIGHTPADDING", (0,0), (-1,-1), 8),
+            ("TOPPADDING", (0,0), (-1,-1), 5),
+            ("BOTTOMPADDING", (0,0), (-1,-1), 5),
+        ]))
+        story.extend([meta_table, Spacer(1, 10)])
+
     source_url = article.get("final_url") or item.get("url", "")
     if source_url:
-        story.append(Paragraph(_pdf_safe_paragraph("پیوند منبع: " + source_url), meta_style))
-    story.append(Spacer(1, 8))
+        story.append(Paragraph(_pdf_safe_paragraph("نشانی منبع: " + source_url), meta_style))
+        story.append(Spacer(1, 8))
+    story.append(HRFlowable(width="100%", thickness=0.7, color=line, spaceBefore=3, spaceAfter=8))
 
-    # The source extractor currently returns text blocks, tables and images separately.
-    # Keep every extracted block; no deliberate summarization or truncation is performed here.
-    for block in translated_blocks:
+    block_types = article.get("block_types", [])
+    for index, block in enumerate(translated_blocks):
         value = str(block or "").strip()
         if not value:
             continue
-        story.append(Paragraph(_pdf_safe_paragraph(value), body_style))
+        block_type = block_types[index] if index < len(block_types) else "p"
+        safe_value = _pdf_safe_paragraph(value)
+        if block_type in ("h1", "h2"):
+            story.append(Paragraph(safe_value, section_style))
+        elif block_type in ("h3", "h4"):
+            story.append(Paragraph(safe_value, subsection_style))
+        elif block_type == "blockquote":
+            story.append(Paragraph(safe_value, quote_style))
+        elif block_type == "li":
+            story.append(Paragraph(_pdf_safe_paragraph("• " + value), body_style))
+        elif block_type == "caption":
+            story.append(Paragraph(safe_value, caption_style))
+        else:
+            story.append(Paragraph(safe_value, body_style))
 
     for idx, table_data in enumerate(translated_tables, 1):
         caption = table_data.get("caption") or f"جدول {idx}"
-        story.append(Paragraph(_pdf_safe_paragraph(caption), heading_style))
+        story.append(Paragraph(_pdf_safe_paragraph(caption), section_style))
         rows = table_data.get("rows", [])
         if rows:
             shaped_rows = []
             for row in rows:
                 shaped_rows.append([
-                    Paragraph(_pdf_safe_paragraph(cell), meta_style)
+                    Paragraph(_pdf_safe_paragraph(cell), table_style)
                     for cell in reversed(row)
                 ])
             tbl = Table(shaped_rows, repeatRows=1, hAlign="RIGHT")
             tbl.setStyle(TableStyle([
                 ("FONTNAME", (0,0), (-1,-1), "SouthPersian"),
-                ("FONTSIZE", (0,0), (-1,-1), 8),
                 ("ALIGN", (0,0), (-1,-1), "RIGHT"),
                 ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-                ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#AAB2BD")),
-                ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#E8EEF2")),
-                ("LEFTPADDING", (0,0), (-1,-1), 5),
-                ("RIGHTPADDING", (0,0), (-1,-1), 5),
-                ("TOPPADDING", (0,0), (-1,-1), 5),
-                ("BOTTOMPADDING", (0,0), (-1,-1), 5),
+                ("GRID", (0,0), (-1,-1), 0.45, line),
+                ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#E5ECEF")),
+                ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F7F9FA")]),
+                ("LEFTPADDING", (0,0), (-1,-1), 6),
+                ("RIGHTPADDING", (0,0), (-1,-1), 6),
+                ("TOPPADDING", (0,0), (-1,-1), 6),
+                ("BOTTOMPADDING", (0,0), (-1,-1), 6),
             ]))
-            story.extend([tbl, Spacer(1, 8)])
+            story.extend([tbl, Spacer(1, 10)])
 
-    # Preserve all images returned by the extractor. Images are included with captions;
-    # exact in-flow placement requires source-specific DOM position mapping.
     image_errors = []
     for idx, image_item in enumerate(article.get("images", []), 1):
         image_url = image_item.get("url", "")
@@ -3484,27 +3638,23 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
         try:
             reader = ImageReader(image_buffer)
             iw, ih = reader.getSize()
-            max_w, max_h = 165*mm, 105*mm
+            max_w, max_h = doc.width, 112*mm
             scale = min(max_w / float(iw), max_h / float(ih), 1.0)
             image_flowable = RLImage(image_buffer, width=iw*scale, height=ih*scale)
             story.append(KeepTogether([
                 image_flowable,
-                Paragraph(_pdf_safe_paragraph(image_item.get("caption") or f"تصویر {idx}"), caption_style),
-                Spacer(1, 8)
+                Paragraph(_pdf_safe_paragraph(image_item.get("caption") or f"شکل {idx}"), caption_style),
+                Spacer(1, 7)
             ]))
         except Exception as exc:
             image_errors.append(f"{image_url} ({exc})")
 
     if image_errors:
-        logger.warning(
-            "PDF created with %d unavailable images (text/tables retained): %s",
-            len(image_errors),
-            "; ".join(image_errors[:5])
-        )
+        logger.warning("PDF created with %d unavailable images: %s", len(image_errors), "; ".join(image_errors[:5]))
 
-    story.append(Spacer(1, 12))
+    story.extend([Spacer(1, 12), HRFlowable(width="100%", thickness=0.6, color=line, spaceBefore=4, spaceAfter=7)])
     story.append(Paragraph(
-        _pdf_safe_paragraph("پایان سند | SOUTH SCIENCE | مجوز/وضعیت: " + str(article.get("license", "نامشخص"))),
+        _pdf_safe_paragraph("پایان مقاله | SOUTH SCIENCE | وضعیت مجوز: " + str(article.get("license", "نامشخص"))),
         meta_style
     ))
     doc.build(story, onFirstPage=_pdf_page_number, onLaterPages=_pdf_page_number)
@@ -3515,7 +3665,6 @@ def create_article_pdf(item, article, translated_blocks, translated_tables):
         os.remove(output_path)
         raise RuntimeError(f"PDF exceeds configured size limit ({PDF_MAX_SIZE} bytes)")
     return output_path
-
 
 def send_document(file_path, caption=""):
     if not os.path.isfile(file_path):
@@ -3531,14 +3680,58 @@ def send_document(file_path, caption=""):
 
 
 def build_pdf_intro(item):
-    title = translate_long(item.get("title", ""))
-    parts = ["🔬 SOUTH SCIENCE", "━━━━━━━━━━━━━━━━━━", "📌 " + title]
+    """Build a compact, branded Telegram preview for each selected article."""
+    raw_title = clean_text(item.get("title", ""))
+    title = translate_long(raw_title) if raw_title else "بدون عنوان"
+    raw_summary = clean_text(item.get("description", ""))
+    summary = ""
+    if raw_summary:
+        try:
+            summary = translate_long(raw_summary[:900])
+        except Exception as exc:
+            logger.warning("Preview summary translation failed: %s", exc)
+            summary = raw_summary[:420]
+    summary = clean_text(summary)
+    if len(summary) > 620:
+        summary = summary[:617].rsplit(" ", 1)[0] + "…"
+
+    esc = html.escape
+    kind_label = "مقاله پژوهشی" if item.get("type") == "paper" else (
+        "خبر دانشگاهی" if item.get("type") == "university" else "خبر علمی"
+    )
+    parts = [
+        "<b>🔬 SOUTH SCIENCE</b>",
+        "<code>━━━━━━━━━━━━━━━━━━</code>",
+        "<b>📌 " + esc(title) + "</b>",
+        "",
+        "<b>🧭 نوع محتوا:</b> " + esc(kind_label),
+    ]
+    if item.get("category"):
+        parts.append("<b>🏷 حوزه:</b> " + esc(str(item["category"])))
+    if item.get("authors"):
+        parts.append("<b>👥 نویسندگان:</b> " + esc(str(item["authors"])[:240]))
+    if item.get("journal"):
+        parts.append("<b>📚 نشریه:</b> " + esc(str(item["journal"])[:180]))
     if item.get("source"):
-        parts.append("🔎 منبع: " + str(item["source"]))
+        parts.append("<b>🔎 منبع:</b> " + esc(str(item["source"])))
     if item.get("date"):
-        parts.append("📅 تاریخ: " + str(item["date"]))
-    parts.extend(["", "📄 نسخه کامل فارسی در فایل PDF پیوست شده است.", item.get("final_url") or item.get("url", "")])
-    return "\n".join(parts)[:1000]
+        parts.append("<b>📅 تاریخ:</b> " + esc(str(item["date"])))
+    if summary:
+        parts.extend(["", "<b>💡 چکیده فارسی</b>", esc(summary)])
+    parts.extend([
+        "",
+        "<code>━━━━━━━━━━━━━━━━━━</code>",
+        "📄 فایل PDF شامل متن ترجمه‌شده در پیام بعدی ارسال می‌شود.",
+        "<i>ترجمه ماشینی است؛ برای استناد علمی به منبع اصلی مراجعه کنید.</i>"
+    ])
+    return "\n".join(parts)
+
+
+def build_article_keyboard(item):
+    url = item.get("final_url") or item.get("url")
+    if not url or not str(url).startswith(("https://", "http://")):
+        return None
+    return {"inline_keyboard": [[{"text": "🌐 مشاهده مقاله در منبع اصلی", "url": str(url)}]]}
 
 
 # =====================================================
@@ -3618,22 +3811,22 @@ def telegram_request(
     )
 
 
-def send_text(message):
+def send_text(message, parse_mode=None, reply_markup=None):
 
     if len(message) > 4096:
+        raise ValueError(f"Telegram message exceeds limit: {len(message)}")
 
-        raise ValueError(
-            f"Telegram message exceeds limit: {len(message)}"
-        )
+    payload = {
+        "chat_id": CHANNEL_ID,
+        "text": message,
+        "disable_web_page_preview": True
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
 
-    return telegram_request(
-        "sendMessage",
-        data={
-            "chat_id": CHANNEL_ID,
-            "text": message,
-            "disable_web_page_preview": True
-        }
-    )
+    return telegram_request("sendMessage", data=payload)
 
 
 def send_photo(photo, caption=""):
@@ -3952,7 +4145,7 @@ def publish_item(item):
 
     try:
         if not record.get("intro_sent"):
-            send_text(intro)
+            send_text(intro, parse_mode="HTML", reply_markup=build_article_keyboard(item))
             record["intro_sent"] = True
             state = load_publication_state()
             state[item_id] = record
