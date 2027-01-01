@@ -1675,5 +1675,31 @@
     "title": "Power-Hungry Data Centers Welcome Analog Chips in 2027",
     "date": "2026-12-31T23:56:09.356109+00:00",
     "status": "title_deduplication"
+  },
+  "ce969faaa20834e2118b194dce6e9800c1014dfbdf09b259ee8c8d90aeb36e6e": {
+    "title": "Who Gets the Moon’s Radio Spectrum?",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/moon-radio-spectrum",
+    "date": "2027-01-01T01:52:23.644209+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "a94d8403596ed96b7fd217fae2f7ebee20ce1012e6348aaf8d0a529ee056a236": {
+    "title": "Who Gets the Moon’s Radio Spectrum?",
+    "date": "2027-01-01T01:52:23.644209+00:00",
+    "status": "title_deduplication"
+  },
+  "e3376dc5835b46ac6dfb9faa335a4bb6a82f0df5e49167e55fc8fa98b0f6fcea": {
+    "title": "IEEE Commemorates 150 Years of the Telephone",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/ieee-150-years-telephone",
+    "date": "2027-01-01T01:53:36.336856+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "4602fb14688b8c5fe62f03ef074957b07bea99f9b00a6f7e831b537f133fa3c5": {
+    "title": "IEEE Commemorates 150 Years of the Telephone",
+    "date": "2027-01-01T01:53:36.336856+00:00",
+    "status": "title_deduplication"
   }
 }
