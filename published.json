@@ -1701,5 +1701,18 @@
     "title": "IEEE Commemorates 150 Years of the Telephone",
     "date": "2027-01-01T01:53:36.336856+00:00",
     "status": "title_deduplication"
+  },
+  "0abcbc34506f020f9c8b58f4a0b6f70703647a53b94695ad22a90f9b5b18ebe4": {
+    "title": "The Trillion-Dollar Dead Heat in R&D Spending",
+    "source": "IEEE Spectrum",
+    "url": "https://spectrum.ieee.org/rd-spending",
+    "date": "2027-01-02T06:10:38.522529+00:00",
+    "version": "11.0",
+    "status": "published"
+  },
+  "00c40b520a43b827923476a18b4faa6e7e35f3148b0e04ff0359b9fa9614fd55": {
+    "title": "The Trillion-Dollar Dead Heat in R&D Spending",
+    "date": "2027-01-02T06:10:38.522529+00:00",
+    "status": "title_deduplication"
   }
 }
